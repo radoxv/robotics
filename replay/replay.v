@@ -22,7 +22,37 @@ import simulation
 import storage.journal
 import storage.pages
 import sync
+import sync.stdatomic
 import time
+
+// replayed_monotonic_domain_mask reserves the top two bits (62..63) of
+// external_device clock IDs so deterministic monotonic replay rehydration
+// (1<<62 for monotonic_local; (1<<63)|domain_id for monotonic_manual) is
+// strictly injective and collision-free with external_device recordings.
+pub const replayed_monotonic_domain_mask = u64(3) << 62
+pub const replayed_monotonic_local_domain_id = u64(1) << 62
+pub const replayed_monotonic_manual_prefix = u64(1) << 63
+
+struct RecordingInstanceCounter {
+mut:
+	next u64 = 1
+}
+
+const recording_instance_counter = RecordingInstanceCounter{}
+
+fn next_recording_instance_id() !u64 {
+	ptr := unsafe { &u64(&recording_instance_counter.next) }
+	for {
+		cur := stdatomic.load_u64(ptr)
+		if cur == max_u64 {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'recording instance id overflow')
+		}
+		if stdatomic.compare_and_swap_u64(ptr, cur, cur + 1) {
+			return cur
+		}
+	}
+	return 0
+}
 
 // Disjoint stable error codes for module robotics.replay (221100..221199).
 pub const err_invalid_config = 221101
@@ -75,9 +105,7 @@ pub:
 	max_gap           time.Duration
 }
 
-// validate enforces all non-empty/positive bounds, valid clock domain/id pair, valid schema version,
-// non-unset policies, and non-negative max_gap.
-pub fn (c RecordingConfig) validate() ! {
+fn (c RecordingConfig) validate_base() ! {
 	if c.recording_id == '' || c.clock_domain == .unset || c.order == .unset
 		|| c.auth_mode == .unset || c.max_frames <= 0 || c.max_payload_bytes <= 0
 		|| c.max_journal_bytes == 0 || c.durability == .unset || i64(c.max_gap) < 0 {
@@ -90,6 +118,17 @@ pub fn (c RecordingConfig) validate() ! {
 	c.schema_version.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid recording schema version')
+	}
+}
+
+// validate enforces all non-empty/positive bounds, valid clock domain/id pair (reserving bits 62..63
+// on external_device and monotonic_manual for injective monotonic replay rehydration), valid schema
+// version, non-unset policies, and non-negative max_gap.
+pub fn (c RecordingConfig) validate() ! {
+	c.validate_base()!
+	if (c.clock_domain == .external_device || c.clock_domain == .monotonic_manual)
+		&& (c.clock_domain_id & replayed_monotonic_domain_mask) != 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'recording clock_domain_id uses reserved monotonic replay bits (62..63)')
 	}
 }
 
@@ -169,17 +208,18 @@ pub fn (mut r ReplayReport) destroy() {
 struct RecordingState {
 	cfg RecordingConfig
 mut:
-	instance_id   u64
-	mtx           sync.Mutex
-	j             journal.Journal
-	auth_key      []u8
-	count         int
-	last_seq      u64
-	last_time     provenance.SampleTime
-	last_obs_mono u64
-	has_last      bool
-	digest        inspect.Digest
-	closed        bool
+	instance_id      u64
+	mtx              sync.Mutex
+	j                journal.Journal
+	auth_key         []u8
+	count            int
+	last_seq         u64
+	last_time        provenance.SampleTime
+	last_obs_mono    u64
+	has_last         bool
+	digest           inspect.Digest
+	closed           bool
+	legacy_read_only bool
 }
 
 // Recording is a mutex-guarded durable journal of stamped robotics.SensorFrames.
@@ -189,7 +229,8 @@ mut:
 	state &RecordingState = unsafe { nil }
 }
 
-const replay_magic = [u8(`R`), `P`, `F`, `1`]!
+const replay_magic_v1 = [u8(`R`), `P`, `F`, `1`]!
+const replay_magic_v2 = [u8(`R`), `P`, `F`, `2`]!
 
 fn replay_codec_limits(max_bytes int) codec.Limits {
 	lim := if max_bytes < 64 { u64(64) } else { u64(max_bytes) }
@@ -319,24 +360,37 @@ fn write_sample_time(mut w codec.Writer, st provenance.SampleTime) ! {
 		w.write_u8(u8(1))!
 		w.write_i64(wt.unix_seconds())!
 		w.write_i32(i32(wt.nanoseconds()))!
+		w.write_i32(i32(wt.offset_minutes()))!
+		w.write_u8(u8(wt.offset_kind()))!
+		w.write_u8(wt.frac_digits())!
+		w.write_u8(u8(wt.source()))!
 	} else {
 		w.write_u8(u8(0))!
 		w.write_i64(i64(0))!
 		w.write_i32(i32(0))!
+		w.write_i32(i32(0))!
+		w.write_u8(u8(0))!
+		w.write_u8(u8(0))!
+		w.write_u8(u8(0))!
 	}
 }
 
 struct DecodedSampleTime {
-	domain    provenance.ClockDomain
-	domain_id u64
-	has_mono  bool
-	mono_ns   u64
-	has_wall  bool
-	wall_sec  i64
-	wall_nsec i32
+	domain        provenance.ClockDomain
+	domain_id     u64
+	has_mono      bool
+	mono_ns       u64
+	has_wall      bool
+	wall_sec      i64
+	wall_nsec     i32
+	wall_off_min  i32
+	wall_off_kind clock.OffsetKind
+	wall_frac_dig u8
+	wall_source   clock.TimeSource
+	is_v1         bool
 }
 
-fn read_sample_time_raw(mut r codec.Reader) !DecodedSampleTime {
+fn read_sample_time_raw(mut r codec.Reader, is_v2 bool) !DecodedSampleTime {
 	dom_u8 := r.read_u8()!
 	dom_id := r.read_u64_le()!
 	has_mono_u8 := r.read_u8()!
@@ -344,6 +398,15 @@ fn read_sample_time_raw(mut r codec.Reader) !DecodedSampleTime {
 	has_wall_u8 := r.read_u8()!
 	wall_sec := r.read_i64()!
 	wall_nsec := r.read_i32()!
+	if has_mono_u8 > u8(1) || has_wall_u8 > u8(1) {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid sample time presence flag in record')
+	}
+	if has_mono_u8 == u8(0) && mono_ns != 0 {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'non-zero absent monotonic ticks in record')
+	}
+	if has_wall_u8 == u8(0) && (wall_sec != 0 || wall_nsec != 0) {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'non-zero absent wall fields in record')
+	}
 	dom := match dom_u8 {
 		1 { provenance.ClockDomain.monotonic_local }
 		2 { provenance.ClockDomain.monotonic_manual }
@@ -353,14 +416,53 @@ fn read_sample_time_raw(mut r codec.Reader) !DecodedSampleTime {
 			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid clock domain in record')
 		}
 	}
+	mut wall_off_min := i32(0)
+	mut okind := clock.OffsetKind.utc_z
+	mut wall_fdig := u8(9)
+	mut tsrc := if dom == .wall_utc {
+		clock.TimeSource.system_utc
+	} else {
+		clock.TimeSource.manual
+	}
+	if is_v2 {
+		wall_off_min = r.read_i32()!
+		wall_ok_u8 := r.read_u8()!
+		wall_fdig = r.read_u8()!
+		wall_src_u8 := r.read_u8()!
+		if has_wall_u8 == u8(1) {
+			okind = match wall_ok_u8 {
+				0 { clock.OffsetKind.utc_z }
+				1 { clock.OffsetKind.fixed_offset }
+				2 { clock.OffsetKind.unknown_local }
+				else {
+					return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid wall offset_kind in record')
+				}
+			}
+			tsrc = match wall_src_u8 {
+				1 { clock.TimeSource.system_utc }
+				2 { clock.TimeSource.system_local }
+				3 { clock.TimeSource.manual }
+				else {
+					return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid wall time source in record')
+				}
+			}
+		} else if wall_off_min != 0 || wall_ok_u8 != 0 || wall_fdig != 0 || wall_src_u8 != 0 {
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'non-zero absent wall metadata in record')
+		}
+	}
 	return DecodedSampleTime{
-		domain:    dom
-		domain_id: dom_id
-		has_mono:  has_mono_u8 != 0
-		mono_ns:   mono_ns
-		has_wall:  has_wall_u8 != 0
-		wall_sec:  wall_sec
-		wall_nsec: wall_nsec
+		domain:        dom
+		domain_id:     dom_id
+		has_mono:      has_mono_u8 != 0
+		mono_ns:       mono_ns
+		has_wall:      has_wall_u8 != 0
+		wall_sec:      wall_sec
+		wall_nsec:     wall_nsec
+		wall_off_min:  wall_off_min
+		wall_off_kind: okind
+		wall_frac_dig: wall_fdig
+		wall_source:   tsrc
+		is_v1:         !is_v2
 	}
 }
 
@@ -408,15 +510,18 @@ fn decode_frame_raw(body []u8) !DecodedFrameRaw {
 	m1 := r.read_u8()!
 	m2 := r.read_u8()!
 	m3 := r.read_u8()!
-	if m0 != replay_magic[0] || m1 != replay_magic[1] || m2 != replay_magic[2]
-		|| m3 != replay_magic[3] {
+	is_v2 := m0 == replay_magic_v2[0] && m1 == replay_magic_v2[1] && m2 == replay_magic_v2[2]
+		&& m3 == replay_magic_v2[3]
+	is_v1 := m0 == replay_magic_v1[0] && m1 == replay_magic_v1[1] && m2 == replay_magic_v1[2]
+		&& m3 == replay_magic_v1[3]
+	if !is_v2 && !is_v1 {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid replay frame magic')
 	}
 	sensor_id_bytes := r.read_length_prefixed_view()!
 	frame_name_bytes := r.read_length_prefixed_view()!
 	source_id_bytes := r.read_length_prefixed_view()!
-	obs := read_sample_time_raw(mut r)!
-	recv := read_sample_time_raw(mut r)!
+	obs := read_sample_time_raw(mut r, is_v2)!
+	recv := read_sample_time_raw(mut r, is_v2)!
 	seq := r.read_u64_le()!
 	qs_u8 := r.read_u8()!
 	qr_u8 := r.read_u8()!
@@ -541,7 +646,8 @@ fn encode_frame_record(frame &robotics.SensorFrame, recording_id string, schema_
 	src_id := frame.source_view().id
 	sid := frame.sensor_id()
 	payload := frame.payload_view()
-	body_cap := 4 + (4 + sid.len) + (4 + frame_str.len) + (4 + src_id.len) + 32 + 32 + 8 + 6 + 8 + 16 + 32 + 4 + payload.len
+	body_cap := 4 + (10 + sid.len) + (10 + frame_str.len) + (10 + src_id.len) + 38 + 38 + 8 +
+		6 + 8 + 16 + 32 + 4 + payload.len
 	total_cap := if auth_mode == .hmac_sha256_authenticated { body_cap + 32 } else { body_cap }
 	mut out := []u8{len: total_cap, cap: total_cap}
 	unsafe { out.flags.set(.noslices) }
@@ -555,10 +661,10 @@ fn encode_frame_record(frame &robotics.SensorFrame, recording_id string, schema_
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to init replay frame encoder')
 	}
-	w.write_u8(replay_magic[0])!
-	w.write_u8(replay_magic[1])!
-	w.write_u8(replay_magic[2])!
-	w.write_u8(replay_magic[3])!
+	w.write_u8(replay_magic_v2[0])!
+	w.write_u8(replay_magic_v2[1])!
+	w.write_u8(replay_magic_v2[2])!
+	w.write_u8(replay_magic_v2[3])!
 	write_str_lp(mut w, sid)!
 	write_str_lp(mut w, frame_str)!
 	write_str_lp(mut w, src_id)!
@@ -613,11 +719,11 @@ fn encode_frame_record(frame &robotics.SensorFrame, recording_id string, schema_
 
 fn reconstruct_sample_time(raw DecodedSampleTime) !provenance.SampleTime {
 	if raw.domain == .wall_utc {
-		if !raw.has_wall {
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'wall_utc sample time missing wall timestamp')
+		if !raw.has_wall || raw.has_mono || raw.domain_id != 0 {
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'wall_utc sample time missing wall timestamp or invalid metadata')
 		}
-		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z, 9,
-			.system_utc) or {
+		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+			raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid wall_utc timestamp')
 		}
@@ -627,9 +733,13 @@ fn reconstruct_sample_time(raw DecodedSampleTime) !provenance.SampleTime {
 		}
 	}
 	if raw.domain == .external_device {
+		if !raw.has_mono || raw.domain_id == 0
+			|| (!raw.is_v1 && (raw.domain_id & replayed_monotonic_domain_mask) != 0) {
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid external_device sample time metadata')
+		}
 		if raw.has_wall {
-			wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z,
-				9, .manual) or {
+			wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+				raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 				errors.destroy_error(err)
 				return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid external_device wall timestamp')
 			}
@@ -647,115 +757,51 @@ fn reconstruct_sample_time(raw DecodedSampleTime) !provenance.SampleTime {
 	if !raw.has_mono {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'monotonic sample time missing monotonic ticks')
 	}
-	init_wall := if raw.has_wall {
-		clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z, 9, .manual) or {
+	if raw.domain == .monotonic_local && raw.domain_id != 0 {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic_local domain_id')
+	}
+	if raw.domain == .monotonic_manual
+		&& (raw.domain_id == 0 || (raw.domain_id & replayed_monotonic_domain_mask) != 0) {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic_manual domain_id')
+	}
+	// Deterministically and injectively map non-portable process monotonic domains
+	// into the reserved top-2-bit external_device namespace (top 2 bits are forbidden
+	// for external_device and monotonic_manual inputs) so consecutive replayed frames
+	// and repeated replays share an identical, collision-free ClockDomain/domain_id.
+	mapped_id := if raw.domain == .monotonic_local {
+		replayed_monotonic_local_domain_id
+	} else {
+		replayed_monotonic_manual_prefix | raw.domain_id
+	}
+	if raw.has_wall {
+		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+			raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic wall timestamp')
 		}
-	} else {
-		clock.new_timestamp(0, 0, 0, .utc_z, 9, .manual) or {
+		return provenance.from_device_clock_with_wall(mapped_id, raw.mono_ns, wall_ts) or {
 			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid default wall timestamp')
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid replayed monotonic+wall sample time')
 		}
 	}
-	mut mc := clock.new_manual_clock(init_wall, raw.mono_ns) or {
+	return provenance.from_device_clock(mapped_id, raw.mono_ns) or {
 		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to construct transient manual clock')
-	}
-	defer {
-		mc.destroy()
-	}
-	inst := mc.monotonic_now() or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to read transient manual clock')
-	}
-	if raw.has_wall {
-		return provenance.from_instant_with_wall(inst, init_wall) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid instant+wall sample time')
-		}
-	}
-	return provenance.from_instant(inst) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid instant sample time')
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid replayed monotonic sample time')
 	}
 }
 
 fn reconstruct_obs_recv_times(obs_raw DecodedSampleTime, recv_raw DecodedSampleTime) !(provenance.SampleTime, provenance.SampleTime) {
-	if obs_raw.domain != .monotonic_local && obs_raw.domain != .monotonic_manual {
-		obs_t := reconstruct_sample_time(obs_raw)!
-		recv_t := reconstruct_sample_time(recv_raw)!
-		return obs_t, recv_t
-	}
 	if recv_raw.domain != obs_raw.domain || recv_raw.domain_id != obs_raw.domain_id {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observed_at and received_at clock domain mismatch')
 	}
-	if !obs_raw.has_mono || !recv_raw.has_mono || recv_raw.mono_ns < obs_raw.mono_ns {
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic observed_at/received_at pair')
-	}
-	delta := recv_raw.mono_ns - obs_raw.mono_ns
-	if delta > u64(max_i64) {
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'monotonic receive delta overflows i64')
-	}
-	obs_wall := if obs_raw.has_wall {
-		clock.new_timestamp(obs_raw.wall_sec, int(obs_raw.wall_nsec), 0, .utc_z, 9,
-			.manual) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic obs wall timestamp')
-		}
-	} else {
-		clock.new_timestamp(0, 0, 0, .utc_z, 9, .manual) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid default wall timestamp')
-		}
-	}
-	mut mc := clock.new_manual_clock(obs_wall, obs_raw.mono_ns) or {
+	obs_t := reconstruct_sample_time(obs_raw)!
+	recv_t := reconstruct_sample_time(recv_raw)!
+	cmp := obs_t.compare_in_domain(recv_t) or {
 		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to construct transient manual clock')
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observed_at and received_at domain comparison failed')
 	}
-	defer {
-		mc.destroy()
-	}
-	obs_inst := mc.monotonic_now() or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to read transient manual clock')
-	}
-	obs_t := if obs_raw.has_wall {
-		provenance.from_instant_with_wall(obs_inst, obs_wall) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid obs instant+wall sample time')
-		}
-	} else {
-		provenance.from_instant(obs_inst) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid obs instant sample time')
-		}
-	}
-	if delta > 0 {
-		mc.advance(time.Duration(i64(delta))) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to advance transient manual clock')
-		}
-	}
-	recv_inst := mc.monotonic_now() or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt_recording, .corrupt, 'failed to read transient manual clock for recv')
-	}
-	recv_t := if recv_raw.has_wall {
-		recv_wall := clock.new_timestamp(recv_raw.wall_sec, int(recv_raw.wall_nsec),
-			0, .utc_z, 9, .manual) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid monotonic recv wall timestamp')
-		}
-		provenance.from_instant_with_wall(recv_inst, recv_wall) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid recv instant+wall sample time')
-		}
-	} else {
-		provenance.from_instant(recv_inst) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid recv instant sample time')
-		}
+	if cmp > 0 {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'received_at precedes observed_at in recording')
 	}
 	return obs_t, recv_t
 }
@@ -769,7 +815,7 @@ fn fixed32_equal(a [32]u8, b [32]u8) bool {
 	return true
 }
 
-fn scan_recovered_journal(mut j journal.Journal, cfg RecordingConfig) !(int, u64, provenance.SampleTime, u64, bool, inspect.Digest) {
+fn scan_recovered_journal(mut j journal.Journal, cfg RecordingConfig, require_all_v1 bool) !(int, u64, provenance.SampleTime, u64, bool, inspect.Digest) {
 	mut count := 0
 	mut last_seq := u64(0)
 	mut last_time := provenance.SampleTime{}
@@ -800,10 +846,70 @@ fn scan_recovered_journal(mut j journal.Journal, cfg RecordingConfig) !(int, u64
 			rec.destroy()
 			return err
 		}
+		if require_all_v1 && !df.obs.is_v1 {
+			unsafe {
+				df.sensor_id.free()
+				df.frame_name.free()
+				df.source_id.free()
+			}
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'legacy RPF1 recovery encountered non-RPF1 record')
+		}
+		frame_ok := spatial.new_frame_id(df.frame_name) or {
+			errors.destroy_error(err)
+			unsafe {
+				df.sensor_id.free()
+				df.frame_name.free()
+				df.source_id.free()
+			}
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid frame_id in recovered replay record')
+		}
+		_ = frame_ok
+		if df.sensor_id == '' || df.source_id == '' {
+			unsafe {
+				df.sensor_id.free()
+				df.frame_name.free()
+				df.source_id.free()
+			}
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'empty sensor_id or source_id in recovered replay record')
+		}
+		mut tmp_src := provenance.new_source(df.source_id) or {
+			errors.destroy_error(err)
+			unsafe {
+				df.sensor_id.free()
+				df.frame_name.free()
+				df.source_id.free()
+			}
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid source_id in recovered replay record')
+		}
+		tmp_src.destroy()
 		unsafe {
 			df.sensor_id.free()
 			df.frame_name.free()
 			df.source_id.free()
+		}
+		_ = quality.new_quality(df.q_status, df.q_reason, df.q_flags) or {
+			errors.destroy_error(err)
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid quality in recovered replay record')
+		}
+		dim := units.Dimension{
+			length:      df.dim_len
+			mass:        df.dim_mass
+			time:        df.dim_time
+			current:     df.dim_cur
+			temperature: df.dim_temp
+			amount:      df.dim_amt
+			luminous:    df.dim_lum
+			information: df.dim_info
+		}
+		_ = units.new_unit(dim, df.unit_scale, df.unit_offset) or {
+			errors.destroy_error(err)
+			rec.destroy()
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid unit in recovered replay record')
 		}
 		if df.obs.domain != cfg.clock_domain || df.obs.domain_id != cfg.clock_domain_id {
 			rec.destroy()
@@ -819,7 +925,7 @@ fn scan_recovered_journal(mut j journal.Journal, cfg RecordingConfig) !(int, u64
 			rec.destroy()
 			return errors.new_literal(err_corrupt_recording, .corrupt, 'recovered payload digest mismatch')
 		}
-		obs_time := reconstruct_sample_time(df.obs) or {
+		obs_time, _ := reconstruct_obs_recv_times(df.obs, df.recv) or {
 			rec.destroy()
 			return err
 		}
@@ -878,6 +984,7 @@ pub fn open_recording_memory(cfg RecordingConfig, auth_key []u8) !Recording {
 			j.destroy()
 		}
 	}
+	inst_id := next_recording_instance_id()!
 	mut st := &RecordingState{
 		cfg:         RecordingConfig{
 			recording_id:      cfg.recording_id.clone()
@@ -892,18 +999,12 @@ pub fn open_recording_memory(cfg RecordingConfig, auth_key []u8) !Recording {
 			durability:        cfg.durability
 			max_gap:           cfg.max_gap
 		}
-		instance_id: u64(0)
+		instance_id: inst_id
 		j:           j
 		auth_key:    cloned_key
 		digest:      inspect.sha256_bytes([]u8{})
 	}
 	st.mtx.init()
-	unsafe {
-		st.instance_id = u64(voidptr(st))
-	}
-	if st.instance_id == 0 {
-		st.instance_id = 1
-	}
 	ok = true
 	return Recording{
 		state: st
@@ -933,9 +1034,10 @@ pub fn open_recording_file(path string, cfg RecordingConfig, auth_key []u8) !Rec
 		}
 	}
 	count, last_seq, last_time, last_obs_mono, has_last, dig := scan_recovered_journal(mut j,
-		cfg)!
+		cfg, false)!
+	inst_id := next_recording_instance_id()!
 	mut st := &RecordingState{
-		cfg:           RecordingConfig{
+		cfg:              RecordingConfig{
 			recording_id:      cfg.recording_id.clone()
 			schema_version:    cfg.schema_version
 			clock_domain:      cfg.clock_domain
@@ -948,27 +1050,89 @@ pub fn open_recording_file(path string, cfg RecordingConfig, auth_key []u8) !Rec
 			durability:        cfg.durability
 			max_gap:           cfg.max_gap
 		}
-		instance_id:   u64(0)
-		j:             j
-		auth_key:      cloned_key
-		count:         count
-		last_seq:      last_seq
-		last_time:     last_time
-		last_obs_mono: last_obs_mono
-		has_last:      has_last
-		digest:        dig
+		instance_id:      inst_id
+		j:                j
+		auth_key:         cloned_key
+		count:            count
+		last_seq:         last_seq
+		last_time:        last_time
+		last_obs_mono:    last_obs_mono
+		has_last:         has_last
+		digest:           dig
+		legacy_read_only: false
 	}
 	st.mtx.init()
-	unsafe {
-		st.instance_id = u64(voidptr(st))
-	}
-	if st.instance_id == 0 {
-		st.instance_id = 1
-	}
 	ok = true
 	return Recording{
 		state: st
 	}
+}
+
+fn build_legacy_rpf1_recording(mut j journal.Journal, cfg RecordingConfig, auth_key []u8) !Recording {
+	mut cloned_key := clone_bytes_noslices(auth_key)
+	mut ok := false
+	defer {
+		if !ok {
+			if cloned_key.len > 0 {
+				memory.zeroize_bytes(mut cloned_key)
+			}
+			unsafe { cloned_key.free() }
+			j.destroy()
+		}
+	}
+	count, last_seq, last_time, last_obs_mono, has_last, dig := scan_recovered_journal(mut j,
+		cfg, true)!
+	if count == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'legacy RPF1 recording contains no records')
+	}
+	inst_id := next_recording_instance_id()!
+	mut st := &RecordingState{
+		cfg:              RecordingConfig{
+			recording_id:      cfg.recording_id.clone()
+			schema_version:    cfg.schema_version
+			clock_domain:      cfg.clock_domain
+			clock_domain_id:   cfg.clock_domain_id
+			order:             cfg.order
+			auth_mode:         cfg.auth_mode
+			max_frames:        cfg.max_frames
+			max_payload_bytes: cfg.max_payload_bytes
+			max_journal_bytes: cfg.max_journal_bytes
+			durability:        cfg.durability
+			max_gap:           cfg.max_gap
+		}
+		instance_id:      inst_id
+		j:                j
+		auth_key:         cloned_key
+		count:            count
+		last_seq:         last_seq
+		last_time:        last_time
+		last_obs_mono:    last_obs_mono
+		has_last:         has_last
+		digest:           dig
+		legacy_read_only: true
+	}
+	st.mtx.init()
+	ok = true
+	return Recording{
+		state: st
+	}
+}
+
+// open_legacy_rpf1_recording_bytes opens a read-only Recording from raw legacy v0.1.0 RPF1
+// journal bytes (including previously valid high-bit external_device clock_domain_id >= 1<<62)
+// for replay and migration with zero filesystem side effects; subsequent append() calls fail
+// closed with err_invalid_config.
+pub fn open_legacy_rpf1_recording_bytes(raw []u8, cfg RecordingConfig, auth_key []u8) !Recording {
+	cfg.validate_base()!
+	validate_auth_key(cfg.auth_mode, auth_key)!
+	if raw.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'legacy RPF1 bytes must not be empty')
+	}
+	jcfg := replay_journal_config(cfg)!
+	mut j := journal.open_memory_from_bytes(raw, jcfg) or {
+		return translate_journal_err(err)
+	}
+	return build_legacy_rpf1_recording(mut j, cfg, auth_key)
 }
 
 // is_valid reports whether rec is initialized and not destroyed.
@@ -991,6 +1155,9 @@ pub fn (mut rec Recording) append(ctx &bctx.Context, frame &robotics.SensorFrame
 	}
 	if rec.state.closed {
 		return errors.new_literal(err_closed, .closed, 'recording is closed')
+	}
+	if rec.state.legacy_read_only {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'legacy RPF1 recording is read-only; migrate to a new recording')
 	}
 	if rec.state.count >= rec.state.cfg.max_frames
 		|| frame.payload_len() > rec.state.cfg.max_payload_bytes {
@@ -1249,6 +1416,7 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 		}
 		if !primitives.constant_time_equal(mac, tag) {
 			c.auth_val = false
+			c.divergences_val++
 			return errors.new_literal(err_auth_failed, .corrupt, 'hmac authentication tag mismatch')
 		}
 	}
@@ -1264,6 +1432,7 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 	calc_dig := inspect.sha256_bytes(payload_slice)
 	if !fixed32_equal(calc_dig.bytes(), df.payload_digest) {
 		c.digest_ok_val = false
+		c.divergences_val++
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'replay payload digest mismatch')
 	}
 	obs_time, recv_time := reconstruct_obs_recv_times(df.obs, df.recv)!
@@ -1314,7 +1483,7 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 		}
 	}
 	if c.has_prev {
-		if df.sequence > c.prev_seq + 1 {
+		if df.sequence > c.prev_seq && df.sequence - c.prev_seq > 1 {
 			c.seq_gaps_val++
 		}
 		if obs_time.same_domain(c.prev_time) {
@@ -1327,17 +1496,46 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 					c.time_gaps_val++
 				}
 			} else {
+				code := errors.code_of(err)
 				errors.destroy_error(err)
+				if code == provenance.err_overflow {
+					// Delta exceeded max_i64 (~292 years), strictly greater than any i64 max_gap.
+					// Compute exact u64 nanoseconds when representable, saturating only beyond max_u64.
+					mut d_ns := max_u64
+					if obs_m := obs_time.monotonic_ns() {
+						if prev_m := c.prev_time.monotonic_ns() {
+							if obs_m >= prev_m {
+								d_ns = obs_m - prev_m
+							}
+						}
+					} else if obs_w := obs_time.wall() {
+						if prev_w := c.prev_time.wall() {
+							mut sec_diff := u64(obs_w.unix_seconds()) - u64(prev_w.unix_seconds())
+							mut nsec_diff := obs_w.nanoseconds() - prev_w.nanoseconds()
+							if nsec_diff < 0 {
+								nsec_diff += 1_000_000_000
+								sec_diff -= 1
+							}
+							ns_per_sec := u64(1_000_000_000)
+							if sec_diff <= max_u64 / ns_per_sec {
+								sec_ns := sec_diff * ns_per_sec
+								if u64(nsec_diff) <= max_u64 - sec_ns {
+									d_ns = sec_ns + u64(nsec_diff)
+								}
+							}
+						}
+					}
+					if d_ns > c.max_gap_ns_val {
+						c.max_gap_ns_val = d_ns
+					}
+					c.time_gaps_val++
+				} else {
+					// Regressive timestamp under .recorded_sequence (err_future_sample) or domain error.
+					c.divergences_val++
+				}
 			}
-		} else if df.obs.has_mono && (df.obs.domain == .monotonic_manual
-			|| df.obs.domain == .monotonic_local) && df.obs.mono_ns >= c.prev_obs_mono {
-			d_ns := df.obs.mono_ns - c.prev_obs_mono
-			if d_ns > c.max_gap_ns_val {
-				c.max_gap_ns_val = d_ns
-			}
-			if d_ns <= u64(max_i64) && i64(d_ns) > i64(rec.state.cfg.max_gap) {
-				c.time_gaps_val++
-			}
+		} else {
+			c.divergences_val++
 		}
 	}
 	c.has_prev = true

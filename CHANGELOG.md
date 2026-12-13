@@ -4,7 +4,58 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+## 0.2.0
+
+- **`robotics.dataset` versioned `v2` `Episode.digest()` & missing-sample hygiene (`F1`, `F2`, `A7`, `A9`):**
+  - Introduce explicit domain-tagged `v2` digest (`robotics.dataset.episode.v2`)
+    encoding full `SampleTime` (`domain`, `domain_id`, `monotonic_ns`, and
+    `wall()` including UTC offset/kind/frac_digits/source on both `.wall_utc`
+    and correlated monotonic/device clocks) plus present `SensorFrame` metadata
+    (`sensor_id`, `source_id`, `sequence`, `quality`, `unit`, `received_at`,
+    `payload_digest`), eliminating the `v0.1.0` `.wall_utc` preimage collision.
+  - Propagate all digest/split writer errors (`!inspect.Digest`, zero `or {}`
+    suppression) with checked capacity arithmetic across `dataset.v`,
+    `sensors.v` (preserving `Calibration` digest format), and `world.v`.
+  - Reject `.unset` and `.ok` in `new_missing_sample` fail-closed.
+- **`robotics.replay` deterministic clock rehydration, generational `instance_id`, recovery & gap accounting (`A1`, `A8`, `F2`):**
+  - Deterministically and injectively rehydrate process-local monotonic
+    recordings into reserved `.external_device` IDs
+    (`replayed_monotonic_domain_mask`, `replayed_monotonic_local_domain_id`,
+    `replayed_monotonic_manual_prefix`) so consecutive frames and repeated
+    replays share identical `ClockDomain`/`domain_id` (`replay → dataset → frames`).
+    New `RPF2` recordings require `clock_domain_id < 1 << 62`; legacy `v0.1.0`
+    `RPF1` journals with high-bit `.external_device` IDs remain readable
+    read-only without filesystem side effects via
+    `open_legacy_rpf1_recording_bytes` for migration.
+  - Preserve full `clock.Timestamp` metadata in `RPF2` wire frames while
+    reading legacy `RPF1` journals (rejecting non-zero absent fields on both);
+    replace `voidptr` `instance_id` with an atomic monotonic counter; validate
+    quality/frame/source/unit/timestamps upfront in `scan_recovered_journal`;
+    count overflow gaps (`> max_i64`, computing exact `u64` wall deltas) in
+    `time_gaps()` and timestamp regressions/tamper anomalies in `divergences()`.
+- **`robotics.ros` lossless timestamp metadata (`A3`):**
+  - Upgrade canonical `MessageAdapterRef` framing to `ROS3`, preserving
+    `offset_minutes`, `offset_kind`, `frac_digits`, and `source` losslessly on
+    `.wall_utc` and `.external_device` frames while disclosing monotonic domain
+    remapping under `is_lossy: true`.
+- **`robotics.eval` physical metric domains, finite delta, unique episode IDs, and snapshot-bound splits (`F5`, `A4`, `A5`, `A6`):**
+  - Enforce explicit physical bounds across all 6 `PhysicalMetricKind`s on both
+    observations and thresholds/baselines, fail closed on non-finite `delta`,
+    enforce unique `episode_id` when non-empty in `ScenarioSet`, bind `SplitSummary`
+    to `Dataset.snapshot_digest()` (`verify_split_matches`,
+    `run_evaluation_on_dataset_split`), and reject duplicate `episode_id` in
+    `verify_no_leakage` / `verify_assignments_no_leakage`.
+- **Linear-time dataset/eval indexing & ThreadSanitizer (`F6`, `F7`):**
+  - Replace quadratic duplicate/group/split scans in `dataset.v` and `eval.v`
+    with bounded 0-leak open-addressing `[]int` tables and O(G log G) stable
+    merge sort; check `bctx.Context` upfront in `run_evaluation_on_split`.
+  - Add concurrent `spawn` tests for `TransformTree` and `Dataset`, a `make tsan`
+    target, and `run_tsan: true` in CI.
+- **Docs & DRIFT governance (`F4b`, `robotics-core`):**
+  - Adopt canonical `.github/tools/check_docs.py`, resolve all 7 `README.md`
+    hygiene errors, link the BOM bootstrapper in `Installation`, align `v_deps`
+    to `ai@v0.1.2`, `iot@v0.1.2`, and `wire@v0.1.1`, and unpin
+    `robotics-core.toml` to dynamic `v.mod` `"version_parity_ok"`.
 
 ## 0.1.0
 

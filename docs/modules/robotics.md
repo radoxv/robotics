@@ -33,7 +33,7 @@ states, digest-stamped sensor frames, SE(3) composition helpers reusing
 
 ## Public API Summary
 
-- Constants & predicates: `version = '0.1.0'`, `has_physical_actuation_authority()`, `allows_implicit_unit_conversion()`.
+- Constants & predicates: `version = '0.2.0'`, `has_physical_actuation_authority()`, `allows_implicit_unit_conversion()`.
 - Enums: `Convention` (`.unset`, `.rep103_enu`, `.ned`), `JointKind` (`.unset`, `.revolute`, `.continuous`, `.prismatic`, `.fixed`).
 - Policies: `FreshnessPolicy` (`max_age`, `usability`, `.validate() !`).
 - Types: `JointSample` (explicit `has_position`/`has_velocity`/`has_effort` — absence != zero), `JointState` (owning; `new_joint_state`, `at`, `find`, `is_fresh_at`, `require_fresh_at`, `clone`, `destroy`), `SensorFrame` (owning; `new_sensor_frame`, `payload_view`, `payload_digest`, `copy_payload_into`, `age_at`, `is_fresh_at`, `require_fresh_at`, `clone`, `destroy`), `ClockSync` (owning wrapper over `wire.timesync.Synchronizer`; `new_clock_sync`, `poll`, `ingest_sample`, `status`, `is_locked_and_within`, `destroy`).

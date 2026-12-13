@@ -473,3 +473,134 @@ fn test_ros_provenance_roundtrip_monotonic_loss_and_max_writers() ! {
 	assert pr_ok.report_ref().dropped_fields_count() == 1
 	pr_ok.destroy()
 }
+
+fn test_ros_preserves_full_clock_timestamp_metadata_losslessly() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	abi := interop.new_abi_version(1, 0, 0, 1)!
+	mut node := new_node(NodeConfig{
+		name:        'meta_node'
+		namespace:   '/robot'
+		distro:      .jazzy
+		domain_id:   0
+		abi_version: abi
+		max_topics:  4
+		max_writers: 4
+		max_readers: 4
+		clock:       clk
+	})!
+	defer {
+		node.destroy()
+	}
+	mut sch := make_test_schema()!
+	defer {
+		sch.destroy()
+	}
+	qos := make_test_qos(.reliable)
+	mut topic := node.create_topic(dds.TopicSpec{
+		name:              'meta_imu'
+		type_name:         'sensor_msgs/msg/Imu'
+		qos:               qos
+		max_payload_bytes: 512
+	}, &sch)!
+	defer {
+		topic.destroy()
+	}
+	canon := canonical_sensor_adapter()
+	mut pub_ep := node.open_publisher(&topic, qos, canon, .reject_lossy_conversion)!
+	defer {
+		pub_ep.destroy()
+	}
+	mut sub_ep := node.open_subscriber(&topic, qos, canon, .reject_lossy_conversion)!
+	defer {
+		sub_ep.destroy()
+	}
+	mut ctx := bctx.background()
+	frame_id := spatial.new_frame_id('imu')!
+	payload := [u8(7), 8, 9]
+	defer {
+		unsafe { payload.free() }
+	}
+
+	// Non-canonical wall metadata: fixed_offset (+120 min), frac_digits=3, source=.manual,
+	// and unknown_local (-00:00), frac_digits=6, source=.system_local must round-trip losslessly.
+	w_obs := clock.new_timestamp(1700000500, 123_000_000, 120, .fixed_offset, 3, .manual)!
+	w_recv := clock.new_timestamp(1700000501, 456_789_000, 0, .unknown_local, 6, .system_local)!
+	tw_obs := provenance.from_wall(w_obs)!
+	tw_recv := provenance.from_wall(w_recv)!
+	mut sf_w := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'imu-meta-w'
+		frame:             frame_id
+		source_id:         'dev.imu.meta'
+		observed_at:       tw_obs
+		received_at:       tw_recv
+		sequence:          10
+		quality:           quality.valid()
+		unit:              units.unit_meter()
+		max_payload_bytes: 256
+	}, payload)!
+	defer {
+		sf_w.destroy()
+	}
+	mut rcpt := pub_ep.publish(mut ctx, &sf_w)!
+	assert !rcpt.report_ref().is_lossy()
+	rcpt.destroy()
+	mut msg, has := sub_ep.read_next(mut ctx)!
+	assert has
+	defer {
+		msg.destroy()
+	}
+	assert !msg.report_ref().is_lossy()
+	out_obs := msg.frame_ref().observed_at().wall() or {
+		assert false, 'missing obs wall'
+		clock.Timestamp{}
+	}
+	out_recv := msg.frame_ref().received_at().wall() or {
+		assert false, 'missing recv wall'
+		clock.Timestamp{}
+	}
+	assert out_obs.unix_seconds() == w_obs.unix_seconds()
+	assert out_obs.nanoseconds() == w_obs.nanoseconds()
+	assert out_obs.offset_minutes() == 120
+	assert out_obs.offset_kind() == .fixed_offset
+	assert out_obs.frac_digits() == 3
+	assert out_obs.source() == .manual
+	assert out_recv.offset_minutes() == 0
+	assert out_recv.offset_kind() == .unknown_local
+	assert out_recv.frac_digits() == 6
+	assert out_recv.source() == .system_local
+
+	// Adv #3 & #4: Exact-fit scratch buffer succeeds, and non-zero absent monotonic ticks fail decode.
+	mut big_buf := []u8{len: 512, cap: 512}
+	unsafe { big_buf.flags.set(.noslices) }
+	defer {
+		unsafe { big_buf.free() }
+	}
+	mut rep_big := canon.encode_into_fn(canon.self, &sf_w, .jazzy, mut big_buf)!
+	exact_n := rep_big.bytes_converted()
+	rep_big.destroy()
+	mut exact_buf := []u8{len: exact_n, cap: exact_n}
+	unsafe { exact_buf.flags.set(.noslices) }
+	defer {
+		unsafe { exact_buf.free() }
+	}
+	mut rep_ex := canon.encode_into_fn(canon.self, &sf_w, .jazzy, mut exact_buf)!
+	assert rep_ex.bytes_converted() == exact_n
+	assert !rep_ex.is_lossy()
+	rep_ex.destroy()
+
+	// Corrupt absent-monotonic ticks in obs sample time (immediately after magic + 3 lp strings + dom(1) + dom_id(8) + has_mono(1)).
+	obs_mono_off := 4 + (1 + sf_w.sensor_id().len) + (1 + 3) + (1 + sf_w.source_view().id.len) + 10
+	exact_buf[obs_mono_off] = u8(0x7f)
+	if mut bad_msg := canon.decode_fn(canon.self, exact_buf, .jazzy, 256) {
+		bad_msg.destroy()
+		assert false, 'non-zero absent monotonic ticks must fail ros decode'
+	} else {
+		assert errors.code_of(err) == err_adapter_failed
+		errors.destroy_error(err)
+	}
+}

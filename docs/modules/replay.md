@@ -33,6 +33,7 @@ gap/divergence reporting (`ReplayReport`).
 
 ## Public API Summary
 
+- Constants: `replayed_monotonic_domain_mask = u64(3) << 62`, `replayed_monotonic_local_domain_id = u64(1) << 62`, `replayed_monotonic_manual_prefix = u64(1) << 63` (injective, collision-free cross-frame and cross-replay clock domain rehydration for process-local monotonic recordings; `RecordingConfig.validate` reserves bits `62..63` for new `RPF2` recordings — replayed monotonic streams cannot be re-recorded directly without mapping to a `< 1 << 62` clock ID; `RPF2` wire format preserves full `clock.Timestamp` metadata while reading legacy `RPF1` journals).
 - Enums: `ReplayOrder` (`.unset`, `.recorded_sequence`, `.observed_time_monotonic`), `AuthMode` (`.unset`, `.unauthenticated_digest_only`, `.hmac_sha256_authenticated`).
 - Config: `RecordingConfig` (`.validate() !`).
-- Types: `Recording` (`open_recording_memory`, `open_recording_file`, `append`, `sync`, `len`, `digest`, `open_cursor`, `close`, `destroy`), `ReplayCursor` (`next`, `report`, `virtual_now_ns`, `position`, `destroy`), `ReplayReport`.
+- Types: `Recording` (`open_recording_memory`, `open_recording_file`, `open_legacy_rpf1_recording_bytes` for pure read-only recovery/migration of legacy `v0.1.0` `RPF1` journal bytes including high-bit `.external_device` IDs without filesystem mutation, `append`, `sync`, `len`, `digest`, `open_cursor`, `close`, `destroy` with atomic generational `instance_id` and upfront recovery validation of quality/frame/source/unit/timestamps), `ReplayCursor` (`next`, `report`, `virtual_now_ns`, `position`, `destroy` reporting exact unsigned overflow time gaps and timestamp-regression/tamper divergences), `ReplayReport`.

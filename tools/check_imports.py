@@ -229,6 +229,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'storage.journal',
         'storage.pages',
         'sync',
+        'sync.stdatomic',
         'time',
     },
     'robotics.dataset': {

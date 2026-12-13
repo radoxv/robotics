@@ -6,15 +6,207 @@ import base.errors
 import drift_v
 import geometry
 import geometry.spatial
+import inspect
 import kernels.units
 import math
 import observations.provenance
 import observations.quality
 import observe
+import os
 import robotics
 import time
 import wire.timesync
 import x.json2
+
+fn is_vmod_ws(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\r` || b == `\n`
+}
+
+fn is_vmod_ident_char(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`) || b == `_`
+		|| b == `.`
+}
+
+fn vmod_version_matches_text(raw string, expected string) bool {
+	if expected == '' {
+		return false
+	}
+	mut depth := 0
+	mut bracket_depth := 0
+	mut i := 0
+	mut version_count := 0
+	mut version_matched := false
+	n := raw.len
+	for i < n {
+		b := raw[i]
+		if b == `/` && i + 1 < n && raw[i + 1] == `/` {
+			i += 2
+			for i < n && raw[i] != `\n` {
+				i++
+			}
+			continue
+		}
+		if b == `/` && i + 1 < n && raw[i + 1] == `*` {
+			i += 2
+			for i + 1 < n && !(raw[i] == `*` && raw[i + 1] == `/`) {
+				i++
+			}
+			i = if i + 1 < n { i + 2 } else { n }
+			continue
+		}
+		if b == `'` || b == `"` {
+			quote := b
+			i++
+			for i < n && raw[i] != quote {
+				if raw[i] == `\\` && i + 1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		if b == `{` {
+			depth++
+			i++
+			continue
+		}
+		if b == `}` {
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if b == `[` {
+			bracket_depth++
+			i++
+			continue
+		}
+		if b == `]` {
+			if bracket_depth > 0 {
+				bracket_depth--
+			}
+			i++
+			continue
+		}
+		if depth == 1 && bracket_depth == 0 && is_vmod_ident_char(b) {
+			key_start := i
+			for i < n && is_vmod_ident_char(raw[i]) {
+				i++
+			}
+			key_len := i - key_start
+			mut j := i
+			for j < n && is_vmod_ws(raw[j]) {
+				j++
+			}
+			if j < n && raw[j] == `:` {
+				key_name := 'version'
+				mut is_ver := key_len == key_name.len
+				if is_ver {
+					for k := 0; k < key_name.len; k++ {
+						if raw[key_start + k] != key_name[k] {
+							is_ver = false
+							break
+						}
+					}
+				}
+				if is_ver {
+					version_count++
+					j++
+					for j < n && is_vmod_ws(raw[j]) {
+						j++
+					}
+					if j < n && (raw[j] == `'` || raw[j] == `"`) {
+						quote := raw[j]
+						v_start := j + 1
+						mut v_end := v_start
+						for v_end < n && raw[v_end] != quote {
+							if raw[v_end] == `\\` && v_end + 1 < n {
+								v_end += 2
+								continue
+							}
+							v_end++
+						}
+						mut eq := v_end < n && v_end - v_start == expected.len
+						if eq {
+							for k := 0; k < expected.len; k++ {
+								if raw[v_start + k] != expected[k] {
+									eq = false
+									break
+								}
+							}
+						}
+						version_matched = eq
+						i = if v_end < n { v_end + 1 } else { n }
+						continue
+					}
+					version_matched = false
+				}
+			}
+			continue
+		}
+		i++
+	}
+	return version_count == 1 && version_matched
+}
+
+fn format_sha256_prefixed(d inspect.Digest) string {
+	hex_chars := '0123456789abcdef'
+	b := d.bytes()
+	mut raw := unsafe { malloc_noscan(72) }
+	prefix := 'sha256:'
+	for i := 0; i < 7; i++ {
+		unsafe {
+			raw[i] = prefix[i]
+		}
+	}
+	for i := 0; i < 32; i++ {
+		unsafe {
+			raw[7 + i * 2] = hex_chars[b[i] >> 4]
+			raw[7 + i * 2 + 1] = hex_chars[b[i] & 0x0f]
+		}
+	}
+	unsafe {
+		raw[71] = 0
+		return raw.vstring_with_len(71)
+	}
+}
+
+fn vmod_version_matches(mut ctx drift_v.DriftContext, expected string) !bool {
+	sep := os.path_separator
+	vmod_path := '${@VMODROOT}${sep}v.mod'
+	defer {
+		unsafe { vmod_path.free() }
+	}
+	raw := os.read_file(vmod_path)!
+	defer {
+		unsafe { raw.free() }
+	}
+	if !ctx.in_mutation {
+		mut lf_buf := []u8{cap: raw.len}
+		unsafe { lf_buf.flags.set(.noslices) }
+		defer {
+			unsafe {
+				if lf_buf.cap > 0 {
+					lf_buf.free()
+				}
+			}
+		}
+		for idx := 0; idx < raw.len; idx++ {
+			if raw[idx] == `\r` && idx + 1 < raw.len && raw[idx + 1] == `\n` {
+				continue
+			}
+			lf_buf << raw[idx]
+		}
+		d := inspect.sha256_bytes(lf_buf)
+		ctx.record_input('v.mod', format_sha256_prefixed(d))
+	}
+	return vmod_version_matches_text(raw, expected)
+}
 
 struct DriftMockTimesyncProvider {
 mut:
@@ -58,7 +250,11 @@ fn run_robotics_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 		'core_honest_predicates' {
 			bool_out = robotics.has_physical_actuation_authority()
 			bool_sec = robotics.allows_implicit_unit_conversion()
-			text_out = robotics.version.clone()
+			if vmod_version_matches(mut ctx, robotics.version)! {
+				text_out = 'version_parity_ok'.clone()
+			} else {
+				text_out = 'version_parity_mismatch'.clone()
+			}
 		}
 		'core_transform_point_ok' {
 			in_val := ctx.when_any(case_id, 'num_input')!.f64()

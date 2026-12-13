@@ -32,4 +32,11 @@ missing-sample markers and deterministic group-leakage-free splits reusing
 
 - Enums: `SplitStrategy` (`.unset`, `.deterministic_group_hash`, `.chronological_group_cut`).
 - Config & rules: `SplitRule` (`.validate() !`, exact basis points summing to `10000`), `DatasetConfig` (`.validate() !`), `EpisodeSpec` (`.validate() !`), `DatasetManifestSpec` (`.validate() !`), `SplitAssignmentSpec` (`.validate() !`).
-- Types & functions: `EpisodeSample` (`new_present_sample`, `new_missing_sample`), `Episode` (`new_episode`), `DatasetManifest` (`new_dataset_manifest`, `encode_into`, `decode_manifest`), `SplitAssignment`, `SplitSummary`, `Dataset` (`new_dataset`, `add_episode`, `episode_count`, `episode_at`, `manifest_clone`, `assign_splits`, `destroy`), `verify_no_leakage`, `verify_assignments_no_leakage`.
+- Types & functions: `EpisodeSample` (`new_present_sample`, `new_missing_sample` rejecting `.unset`/`.ok`), `Episode` (`new_episode`, versioned `v2` SHA-256 digest `robotics.dataset.episode.v2` encoding full `SampleTime` including `wall()` on `.wall_utc`/correlated clocks and `SensorFrame` metadata), `DatasetManifest` (`new_dataset_manifest`, `encode_into`, `decode_manifest`), `SplitAssignment`, `SplitSummary` (`dataset_digest`, `verify_episodes_in_split`), `Dataset` (`new_dataset`, `add_episode`, `episode_count`, `episode_at`, `manifest_clone`, `snapshot_digest`, `verify_split_matches`, `assign_splits`, `destroy`), `verify_no_leakage`, `verify_assignments_no_leakage` (rejecting both cross-split groups and duplicate `episode_id`).
+
+## Digest Format Reference (`v0.1.0` → `v2`)
+
+- Legacy `v0.1.0` reference vectors (before `v2` domain tag & full `SampleTime`/`SensorFrame` encoding):
+  - `.wall_utc` missing sample (`ep-1`/`g-1`/`base_link`/`.comm_loss`): `9f4539290b5de6b102c180fc26585503a09998d9a92551068b30e4fa669614f9` (previously collided across distinct wall timestamps).
+  - `.external_device(7, 1000)` present sample (`ep-dev`/`g-1`/`base_link`, payload `[0x10, 0x20, 0x30]`): `647152e81ef44c189744d6301b95e8ce645721eb741a21b2e798e6a8d0a34187`.
+- `v2` (`robotics.dataset.episode.v2`) encodes full `SampleTime` (`domain`, `domain_id`, `monotonic_ns`, and `wall()` with offset/kind/frac_digits/source) plus present `SensorFrame` metadata (`sensor_id`, `source_id`, `sequence`, `quality`, `unit`, `received_at`, `payload_digest`) with checked capacity arithmetic and fallible error propagation.

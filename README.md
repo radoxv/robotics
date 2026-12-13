@@ -1,6 +1,7 @@
 # robotics
 
 [![CI](https://github.com/radoxv/robotics/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/robotics/actions/workflows/ci.yml)
+[![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)](.v-version)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![17 modules](https://img.shields.io/badge/modules-17-2ea44f.svg)](#modules)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
@@ -10,106 +11,50 @@ kinematic model, sensor acquisition, non-authoritative perception, conservative
 sensor fusion, bounded mapping, localization, world snapshot, declarative task,
 authenticated zero-effect replay, leakage-free dataset, physical offline
 evaluation, independent safety observation, ROS 2/DDS adapter, and read-only
-diagnostics library for **V** (Phase 07 of the V6 ecosystem).
+diagnostics library for **V** (**V 0.5.3** baseline, default GC and `-gc none`).
 
 - **Mechanism strictly separated from policy:** zero values and `.unset` enum
-  discriminants fail closed across every coordinate convention, lookup policy,
-  asset sandbox, calibration policy, fusion correlation/outlier policy,
-  occupancy threshold, task execution mode, replay ordering/authentication mode,
-  dataset split strategy, evaluation metric direction, safety state, ROS loss
-  policy, and diagnostics overflow policy. Rejected calls never partially mutate
-  live state or caller `dst` buffers.
-- **Progressive lower-layer dogfooding:** directly composes `base.errors`,
-  `base.context` (`as bctx`), `memory`, `kernels.units`, `kernels.stats`,
-  `codec`, `codec.schema`, `codec.interop`, `collections.spatial`,
-  `storage.journal`, `storage.pages`, `state`, `inspect`, `observe`, `security`,
-  `security.capabilities`, `security.policy`, `security.primitives`,
-  `security.privacy`, `ai`, `ai.eval`, `ai.multimodal`, `ai.skills`,
-  `geometry`, `geometry.spatial`, `observations`, `observations.provenance`,
-  `observations.quality`, `observations.uncertainty`, `simulation`,
-  `simulation.robotics_sim`, `wire.dds`, `wire.timesync`, and `iot.health`
-  without duplicating foundational primitives.
-- **Honest domain & safety boundaries (zero autonomous physical actuation):**
-  - `robotics`: canonical units, frames (`geometry.spatial`), `JointState`
-    (absence != zero), `SensorFrame`, and `ClockSync` delegating directly to
-    `wire.timesync` (`has_physical_actuation_authority() == false`,
-    `allows_implicit_unit_conversion() == false`).
-  - `robotics.frames`: acyclic `TransformTree` forest with explicit clock
-    domains, bounded history, SLERP/linear interpolation strictly within
-    `[t0, t1]`, and zero silent extrapolation (`allows_silent_extrapolation() == false`).
-  - `robotics.scene`: versioned digital-twin scene graph with canonical asset
-    sandboxing, digest verification, and bounded meshes (`is_graphics_renderer() == false`,
-    `allows_unsandboxed_asset_paths() == false`).
-  - `robotics.model`: validated kinematic trees (`RobotModel`, `Link`,
-    `JointSpec`) and a depth-/byte-bounded DTD-rejecting URDF-subset parser;
-    `JointSpec` is description only (`issues_joint_commands() == false`,
-    `executes_untrusted_model_scripts() == false`).
-  - `robotics.sensors`: capability-gated `Sensor` adapter with versioned
-    `Calibration` expiry enforcement and zero-leak scratch reads
-    (`accesses_hardware_directly() == false`,
-    `trusts_uncalibrated_frames_silently() == false`).
-  - `robotics.perception`: probabilistic `Detection`, `Segmentation`, and
-    `PerceptionReport` with decompression-bomb guards, model digests, drift
-    status, and explicit unknown handling (`grants_physical_authority() == false`,
-    `produces_deterministic_ground_truth() == false`).
-  - `robotics.fusion`: unit-, frame-, and clock-domain-checked scalar and pose
-    fusion supporting explicit `.independent_inverse_variance` and conservative
-    `.covariance_intersection`, Mahalanobis outlier handling, and `ResidualReport`
-    (`assumes_uncorrelated_without_policy() == false`).
-  - `robotics.mapping`: RAM-bounded `OccupancyMap`/`OccupancyView` (where
-    `.unknown` is strictly distinct from `.free`) and `PointCloud`
-    (`performs_motion_planning() == false`, `treats_unknown_as_free() == false`).
-  - `robotics.localization`: canonical `observations.Estimate[spatial.Pose]`
-    wrapper, explicit `.unknown`/`.stale`/`.degraded`/`.lost` status, and
-    offline ATE/angular trajectory evaluation (`guarantees_global_convergence() == false`).
-  - `robotics.world`: coherent `WorldSnapshot` strictly separating observed/static
-    `WorldFact`s from probabilistic `WorldEstimate`s and preserving missing entity
-    markers (`fabricates_missing_observations() == false`,
-    `merges_estimates_as_ground_truth() == false`).
-  - `robotics.tasks`: declarative `TaskSpec` validation against fresh world
-    snapshots and `ai.skills.SkillCatalog`, capability + external policy
-    authorization, and strict state transitions without physical dispatch
-    (`dispatches_physical_actuation() == false`, `authorizes_implicitly() == false`).
-  - `robotics.replay`: `storage.journal.Journal`-backed `Recording` with
-    optional HMAC-SHA256 authentication, `simulation.VirtualClock` `ReplayCursor`,
-    gap/divergence reporting, and zero physical side effects
-    (`produces_physical_effects() == false`).
-  - `robotics.dataset`: provenance- and privacy-enforced `DatasetManifest`,
-    explicit missing-sample markers in `Episode`, and exact basis-point
-    group-leakage-free `SplitRule` (`allows_cross_split_leakage() == false`,
-    `strips_provenance_on_split() == false`).
-  - `robotics.eval`: physical-unit offline `EvaluationReport` with baseline
-    comparison, explicit uncertainty intervals, and mandatory sim-to-real
-    disclaimers (`certifies_real_world_safety() == false`,
-    `treats_sim_pass_as_field_safe() == false`).
-  - `robotics.safety`: fail-closed observation interface toward independent
-    supervisors composing `security.policy.authorize` and hash-chained
-    `security.AuditLog` with zero bypass (`is_safety_critical_controller() == false`,
-    `allows_policy_bypass() == false`, `certifies_iso10218() == false`).
-  - `robotics.ros`: ROS 2 / micro-ROS adapter over `wire.dds` enforcing RxO QoS,
-    `codec.interop.AbiVersion` compatibility, message ownership, and explicit
-    lossy-conversion disclosure (`implements_native_rmw() == false`,
-    `silently_drops_conversion_loss() == false`).
-  - `robotics.diagnostics`: read-only privacy-redacted `Collector` reusing
-    `iot.health.HealthState` (including `.unknown` and `.stale`) and
-    `observe.RedactorRef` (`replaces_safety_supervisor() == false`,
-    `mutates_robot_state() == false`).
-- **Dual memory mode (GC default & `-gc none`):** designed and gated for
-  **0 leaks** under Linux GCC ASan/LSan/UBSan (`make lsan` and `make ext-probe`)
-  and **0 diagnostics** under `vlint` (`make lint`).
-- **Strictly acyclic Phase-07 DAG:** runtime dependencies are restricted
-  exclusively to lower-layer V6 repositories declared in [`v.mod`](v.mod) and
-  pinned in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) `v_deps`,
-  audited by [`tools/check_imports.py`](tools/check_imports.py).
+  discriminants fail closed across every module; rejected calls never partially
+  mutate live state or caller `dst` buffers.
+- **Zero autonomous physical actuation:** every module enforces explicit
+  epistemic and safety boundaries (`has_physical_actuation_authority() == false`,
+  `allows_silent_extrapolation() == false`, `certifies_real_world_safety() == false`).
+- **Dual memory mode & sanitizers:** verified for **0 leaks** under Linux GCC
+  ASan/LSan/UBSan (`make lsan` and `make ext-probe`), **0 races** under
+  ThreadSanitizer (`make tsan`), and **0 diagnostics** under `vlint` (`make lint`).
+- **Strictly acyclic dependency DAG:** runtime dependencies are restricted to
+  the lower-layer repositories declared in [`v.mod`](v.mod) and audited by
+  [`tools/check_imports.py`](tools/check_imports.py). See [`examples/`](examples/)
+  for runnable end-to-end code and [Module Boundaries](#module-boundaries) below.
 
 ## Installation
 
 Compiler, static-analyzer, and DRIFT baselines are pinned in machine-readable
-files: [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+files: [`.v-version`](.v-version) (**V 0.5.3**), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Add `radoxv/robotics`
-and its direct dependencies to your `v.mod` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
-for the complete pinned transitive closure):
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+### Recommended: verified ecosystem BOM bootstrap
+
+`radoxv/robotics` has a 28-module transitive dependency closure. Install the
+exact verified release tarballs from the organization Bill of Materials
+([`ecosystem/versions.json`](https://github.com/radoxv/.github/blob/main/ecosystem/versions.json))
+using [`tools/bootstrap_vmodules.py`](https://github.com/radoxv/.github/blob/main/tools/bootstrap_vmodules.py)
+(see the [organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test)):
+
+```sh
+python3 tools/bootstrap_vmodules.py \
+  --bom ecosystem/versions.json \
+  --dest "$HOME/.vmodules" \
+  --modules robotics \
+  --source tarball \
+  --verify-v
+```
+
+### Manual fallback (`v.mod`)
+
+<details>
+<summary>Direct dependency list for manual <code>v.mod</code> configuration</summary>
 
 ```v
 Module {
@@ -136,6 +81,11 @@ Module {
 	]
 }
 ```
+
+See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the complete
+pinned transitive closure.
+
+</details>
 
 ## Quick Start
 
@@ -212,7 +162,7 @@ From the library checkout, run the bundled end-to-end example with
 
 ## Modules
 
-| Module | V6 Surface | Error Range | Specification |
+| Module | Surface | Error Range | Specification |
 | --- | --- | --- | --- |
 | `robotics` | `robotics` | `220000..220099` | [`docs/modules/robotics.md`](docs/modules/robotics.md) |
 | `robotics.frames` | `robotics.frames` | `220100..220199` | [`docs/modules/frames.md`](docs/modules/frames.md) |
@@ -231,6 +181,31 @@ From the library checkout, run the bundled end-to-end example with
 | `robotics.safety` | `robotics.safety` | `221400..221499` | [`docs/modules/safety.md`](docs/modules/safety.md) |
 | `robotics.ros` | `robotics.ros` | `221500..221599` | [`docs/modules/ros.md`](docs/modules/ros.md) |
 | `robotics.diagnostics` | `robotics.diagnostics` | `221600..221699` | [`docs/modules/diagnostics.md`](docs/modules/diagnostics.md) |
+
+## Module Boundaries
+
+<details>
+<summary>Honest epistemic &amp; safety predicates across all 17 modules</summary>
+
+- `robotics`: canonical units, frames (`geometry.spatial`), `JointState` (absence != zero), `SensorFrame`, and `ClockSync` delegating to `wire.timesync` (`has_physical_actuation_authority() == false`, `allows_implicit_unit_conversion() == false`).
+- `robotics.frames`: acyclic `TransformTree` with explicit clock domains, bounded history, SLERP/linear interpolation within `[t0, t1]`, and zero silent extrapolation (`allows_silent_extrapolation() == false`).
+- `robotics.scene`: versioned digital-twin scene graph with canonical asset sandboxing and digest verification (`is_graphics_renderer() == false`, `allows_unsandboxed_asset_paths() == false`).
+- `robotics.model`: validated kinematic trees (`RobotModel`, `Link`, `JointSpec`) and a depth-/byte-bounded DTD-rejecting URDF-subset parser (`issues_joint_commands() == false`, `executes_untrusted_model_scripts() == false`).
+- `robotics.sensors`: capability-gated `Sensor` adapter with versioned `Calibration` expiry checks (`accesses_hardware_directly() == false`, `trusts_uncalibrated_frames_silently() == false`).
+- `robotics.perception`: probabilistic `Detection`, `Segmentation`, and `PerceptionReport` with decompression-bomb guards, model digests, and drift status (`grants_physical_authority() == false`, `produces_deterministic_ground_truth() == false`).
+- `robotics.fusion`: unit-, frame-, and clock-domain-checked scalar and pose fusion with `.independent_inverse_variance` and `.covariance_intersection` (`assumes_uncorrelated_without_policy() == false`).
+- `robotics.mapping`: RAM-bounded `OccupancyMap` (`.unknown` strictly distinct from `.free`) and `PointCloud` (`performs_motion_planning() == false`, `treats_unknown_as_free() == false`).
+- `robotics.localization`: `observations.Estimate[spatial.Pose]` wrapper, explicit `.unknown`/`.stale`/`.degraded`/`.lost` status, and offline ATE evaluation (`guarantees_global_convergence() == false`).
+- `robotics.world`: `WorldSnapshot` separating observed `WorldFact`s from probabilistic `WorldEstimate`s and preserving missing entity markers (`fabricates_missing_observations() == false`, `merges_estimates_as_ground_truth() == false`).
+- `robotics.tasks`: declarative `TaskSpec` validation against fresh world snapshots and `ai.skills.SkillCatalog` without physical dispatch (`dispatches_physical_actuation() == false`, `authorizes_implicitly() == false`).
+- `robotics.replay`: `storage.journal.Journal`-backed `Recording` with optional HMAC-SHA256 authentication, `simulation.VirtualClock` `ReplayCursor`, and zero physical effects (`produces_physical_effects() == false`).
+- `robotics.dataset`: provenance- and privacy-enforced `DatasetManifest`, explicit missing-sample markers in `Episode`, and leakage-free `SplitRule` (`allows_cross_split_leakage() == false`, `strips_provenance_on_split() == false`).
+- `robotics.eval`: physical-unit offline `EvaluationReport` with baseline comparison, uncertainty intervals, and mandatory sim-to-real disclaimers (`certifies_real_world_safety() == false`, `treats_sim_pass_as_field_safe() == false`).
+- `robotics.safety`: fail-closed observation interface toward independent supervisors over `security.policy` and `security.AuditLog` (`is_safety_critical_controller() == false`, `allows_policy_bypass() == false`, `certifies_iso10218() == false`).
+- `robotics.ros`: ROS 2 / micro-ROS adapter over `wire.dds` enforcing RxO QoS, `codec.interop.AbiVersion`, and explicit lossy-conversion disclosure (`implements_native_rmw() == false`, `silently_drops_conversion_loss() == false`).
+- `robotics.diagnostics`: read-only privacy-redacted `Collector` over `iot.health.HealthState` and `observe.RedactorRef` (`replaces_safety_supervisor() == false`, `mutates_robot_state() == false`).
+
+</details>
 
 ## Documentation
 

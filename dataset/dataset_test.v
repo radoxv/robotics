@@ -1,6 +1,7 @@
 module dataset
 
 import ai.eval as aieval
+import base.clock
 import base.errors
 import codec.schema
 import geometry.spatial
@@ -10,6 +11,7 @@ import observations.provenance
 import observations.quality
 import robotics
 import security.privacy
+import time
 
 fn make_test_manifest(cls privacy.DataClassification, clr privacy.ExportClearance, consented bool, redacted bool) !DatasetManifest {
 	mut pdata := [u8(0x01), 0x02, 0x03]
@@ -433,4 +435,498 @@ fn test_dataset_chronological_zero_weight_and_canonical_bool() ! {
 	ds1.destroy()
 	m.destroy()
 	unsafe { free(m) }
+}
+
+fn make_ds_indexed_id(prefix string, idx int) string {
+	mut digits := [20]u8{}
+	mut dlen := 0
+	mut v := idx
+	if v == 0 {
+		digits[0] = `0`
+		dlen = 1
+	} else {
+		for v > 0 {
+			digits[dlen] = u8(`0` + (v % 10))
+			v /= 10
+			dlen++
+		}
+	}
+	total := prefix.len + dlen
+	mut raw := unsafe { malloc_noscan(total + 1) }
+	for i := 0; i < prefix.len; i++ {
+		unsafe {
+			raw[i] = prefix[i]
+		}
+	}
+	for i := 0; i < dlen; i++ {
+		unsafe {
+			raw[prefix.len + i] = digits[dlen - 1 - i]
+		}
+	}
+	unsafe {
+		raw[total] = 0
+		return raw.vstring_with_len(total)
+	}
+}
+
+fn test_episode_digest_v2_wall_metadata_and_missing_sample_reasons() ! {
+	f := spatial.new_frame_id('base_link')!
+	// F2: new_missing_sample rejects .unset and .ok fail-closed.
+	w1 := clock.new_timestamp(1700000000, 0, 0, .utc_z, 9, .system_utc)!
+	w2 := clock.new_timestamp(1700000000, 1, 0, .utc_z, 9, .system_utc)!
+	w_neg := clock.new_timestamp(-1, 999_999_999, 0, .utc_z, 9, .system_utc)!
+	w_off := clock.new_timestamp(1700000000, 0, 60, .fixed_offset, 3, .manual)!
+	tw1 := provenance.from_wall(w1)!
+	tw2 := provenance.from_wall(w2)!
+	tw_neg := provenance.from_wall(w_neg)!
+	tw_off := provenance.from_wall(w_off)!
+
+	if mut bad_unset := new_missing_sample(f, tw1, .unset) {
+		bad_unset.destroy()
+		assert false, '.unset reason must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	if mut bad_ok := new_missing_sample(f, tw1, .ok) {
+		bad_ok.destroy()
+		assert false, '.ok reason must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// F1: distinct .wall_utc timestamps must produce distinct v2 digests (no longer v0.1.0 9f453929... collision).
+	mut sm1 := &EpisodeSample{}
+	defer {
+		sm1.destroy()
+		unsafe { free(sm1) }
+	}
+	sm1_v := new_missing_sample(f, tw1, .comm_loss)!
+	unsafe {
+		*sm1 = sm1_v
+	}
+	mut sm2 := &EpisodeSample{}
+	defer {
+		sm2.destroy()
+		unsafe { free(sm2) }
+	}
+	sm2_v := new_missing_sample(f, tw2, .comm_loss)!
+	unsafe {
+		*sm2 = sm2_v
+	}
+	mut sm3 := &EpisodeSample{}
+	defer {
+		sm3.destroy()
+		unsafe { free(sm3) }
+	}
+	sm3_v := new_missing_sample(f, tw_neg, .comm_loss)!
+	unsafe {
+		*sm3 = sm3_v
+	}
+	mut sm4 := &EpisodeSample{}
+	defer {
+		sm4.destroy()
+		unsafe { free(sm4) }
+	}
+	sm4_v := new_missing_sample(f, tw_off, .comm_loss)!
+	unsafe {
+		*sm4 = sm4_v
+	}
+	mut a1 := [sm1]
+	mut a2 := [sm2]
+	mut a3 := [sm3]
+	mut a4 := [sm4]
+	defer {
+		unsafe {
+			a1.free()
+			a2.free()
+			a3.free()
+			a4.free()
+		}
+	}
+	spec := EpisodeSpec{
+		episode_id: 'ep-1'
+		group_id:   'g-1'
+		frame:      f
+	}
+	mut ep_w1 := &Episode{}
+	defer {
+		ep_w1.destroy()
+		unsafe { free(ep_w1) }
+	}
+	ep_w1_v := new_episode(spec, a1, 4)!
+	unsafe {
+		*ep_w1 = ep_w1_v
+	}
+	mut ep_w2 := &Episode{}
+	defer {
+		ep_w2.destroy()
+		unsafe { free(ep_w2) }
+	}
+	ep_w2_v := new_episode(spec, a2, 4)!
+	unsafe {
+		*ep_w2 = ep_w2_v
+	}
+	mut ep_w3 := &Episode{}
+	defer {
+		ep_w3.destroy()
+		unsafe { free(ep_w3) }
+	}
+	ep_w3_v := new_episode(spec, a3, 4)!
+	unsafe {
+		*ep_w3 = ep_w3_v
+	}
+	mut ep_w4 := &Episode{}
+	defer {
+		ep_w4.destroy()
+		unsafe { free(ep_w4) }
+	}
+	ep_w4_v := new_episode(spec, a4, 4)!
+	unsafe {
+		*ep_w4 = ep_w4_v
+	}
+	v010_collision := inspect.digest_from_hex('9f4539290b5de6b102c180fc26585503a09998d9a92551068b30e4fa669614f9')!
+	assert !ep_w1.digest().equal(v010_collision)
+	assert !ep_w1.digest().equal(ep_w2.digest())
+	assert !ep_w1.digest().equal(ep_w3.digest())
+	assert !ep_w2.digest().equal(ep_w3.digest())
+	assert !ep_w1.digest().equal(ep_w4.digest())
+
+	// A9: correlated wall() on device clock and SensorFrame metadata (sensor_id, sequence, quality, received_at)
+	// must all influence Episode.digest().
+	t_dev_a := provenance.from_device_clock_with_wall(7, 1000, w1)!
+	t_dev_b := provenance.from_device_clock_with_wall(7, 1000, w2)!
+	t_dev_recv := provenance.from_device_clock_with_wall(7, 1500, w1)!
+	pay := [u8(0x10), 0x20, 0x30]
+	defer {
+		unsafe { pay.free() }
+	}
+	mut sf_a := &robotics.SensorFrame{}
+	defer {
+		sf_a.destroy()
+		unsafe { free(sf_a) }
+	}
+	sf_a_v := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'cam-1'
+		frame:             f
+		source_id:         'dev.cam.01'
+		observed_at:       t_dev_a
+		received_at:       t_dev_a
+		sequence:          1
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	unsafe {
+		*sf_a = sf_a_v
+	}
+	mut sf_wall_diff := &robotics.SensorFrame{}
+	defer {
+		sf_wall_diff.destroy()
+		unsafe { free(sf_wall_diff) }
+	}
+	sf_wd_v := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'cam-1'
+		frame:             f
+		source_id:         'dev.cam.01'
+		observed_at:       t_dev_b
+		received_at:       t_dev_b
+		sequence:          1
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	unsafe {
+		*sf_wall_diff = sf_wd_v
+	}
+	mut sf_meta_diff := &robotics.SensorFrame{}
+	defer {
+		sf_meta_diff.destroy()
+		unsafe { free(sf_meta_diff) }
+	}
+	sf_md_v := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'cam-2'
+		frame:             f
+		source_id:         'dev.cam.01'
+		observed_at:       t_dev_a
+		received_at:       t_dev_recv
+		sequence:          2
+		quality:           quality.uncertain(.comm_loss)!
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	unsafe {
+		*sf_meta_diff = sf_md_v
+	}
+	mut sp_a := &EpisodeSample{}
+	defer {
+		sp_a.destroy()
+		unsafe { free(sp_a) }
+	}
+	sp_a_v := new_present_sample(sf_a)!
+	unsafe {
+		*sp_a = sp_a_v
+	}
+	mut sp_wd := &EpisodeSample{}
+	defer {
+		sp_wd.destroy()
+		unsafe { free(sp_wd) }
+	}
+	sp_wd_v := new_present_sample(sf_wall_diff)!
+	unsafe {
+		*sp_wd = sp_wd_v
+	}
+	mut sp_md := &EpisodeSample{}
+	defer {
+		sp_md.destroy()
+		unsafe { free(sp_md) }
+	}
+	sp_md_v := new_present_sample(sf_meta_diff)!
+	unsafe {
+		*sp_md = sp_md_v
+	}
+	mut pa := [sp_a]
+	mut pwd := [sp_wd]
+	mut pmd := [sp_md]
+	defer {
+		unsafe {
+			pa.free()
+			pwd.free()
+			pmd.free()
+		}
+	}
+	mut ep_pa := &Episode{}
+	defer {
+		ep_pa.destroy()
+		unsafe { free(ep_pa) }
+	}
+	ep_pa_v := new_episode(spec, pa, 4)!
+	unsafe {
+		*ep_pa = ep_pa_v
+	}
+	mut ep_pwd := &Episode{}
+	defer {
+		ep_pwd.destroy()
+		unsafe { free(ep_pwd) }
+	}
+	ep_pwd_v := new_episode(spec, pwd, 4)!
+	unsafe {
+		*ep_pwd = ep_pwd_v
+	}
+	mut ep_pmd := &Episode{}
+	defer {
+		ep_pmd.destroy()
+		unsafe { free(ep_pmd) }
+	}
+	ep_pmd_v := new_episode(spec, pmd, 4)!
+	unsafe {
+		*ep_pmd = ep_pmd_v
+	}
+	assert !ep_pa.digest().equal(ep_pwd.digest())
+	assert !ep_pa.digest().equal(ep_pmd.digest())
+
+	// A7: exact-fit manifest encode_into buffer must succeed (no +15 B over-budget rejection).
+	mut m := make_test_manifest(.internal, .internal_only, true, true)!
+	defer {
+		m.destroy()
+	}
+	mut big := []u8{len: 512, cap: 512}
+	unsafe { big.flags.set(.noslices) }
+	defer {
+		unsafe { big.free() }
+	}
+	exact_len := m.encode_into(mut big)!
+	mut exact_buf := []u8{len: exact_len, cap: exact_len}
+	unsafe { exact_buf.flags.set(.noslices) }
+	defer {
+		unsafe { exact_buf.free() }
+	}
+	assert m.encode_into(mut exact_buf)! == exact_len
+}
+
+fn test_split_snapshot_binding_and_duplicate_episode_leakage() ! {
+	// A4: verify_assignments_no_leakage rejects duplicate episode_id even across distinct groups/splits.
+	mut dup_ep := [
+		SplitAssignmentSpec{
+			episode_id: 'ep-dup'
+			group_id:   'g-1'
+			split:      aieval.DatasetSplit.train
+		},
+		SplitAssignmentSpec{
+			episode_id: 'ep-dup'
+			group_id:   'g-2'
+			split:      aieval.DatasetSplit.test
+		},
+	]
+	defer {
+		unsafe { dup_ep.free() }
+	}
+	if _ := verify_assignments_no_leakage(dup_ep) {
+		assert false, 'duplicate episode_id across groups/splits must fail'
+	} else {
+		assert errors.code_of(err) == err_data_leakage
+		errors.destroy_error(err)
+	}
+
+	// A4: SplitSummary dataset_digest binds to the exact Dataset snapshot; adding an episode invalidates it.
+	mut m := &DatasetManifest{}
+	defer {
+		m.destroy()
+		unsafe { free(m) }
+	}
+	m_v := make_test_manifest(.internal, .internal_only, true, true)!
+	unsafe {
+		*m = m_v
+	}
+	mut ds := new_dataset(DatasetConfig{
+		max_episodes:            8
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         3
+	}, m)!
+	defer {
+		ds.destroy()
+	}
+	frame := spatial.new_frame_id('cam')!
+	mut e1 := &Episode{}
+	defer {
+		e1.destroy()
+		unsafe { free(e1) }
+	}
+	e1_v := make_ep_for_split_test('ep-s1', 'g-1', frame, 1000)!
+	unsafe {
+		*e1 = e1_v
+	}
+	ds.add_episode(e1)!
+	mut sum := ds.assign_splits(SplitRule{
+		strategy:       .chronological_group_cut
+		seed:           1
+		train_bps:      0
+		validation_bps: 0
+		test_bps:       10000
+	})!
+	defer {
+		sum.destroy()
+	}
+	assert sum.dataset_digest().equal(ds.snapshot_digest()!)
+	ds.verify_split_matches(&sum)!
+
+	mut e2 := &Episode{}
+	defer {
+		e2.destroy()
+		unsafe { free(e2) }
+	}
+	e2_v := make_ep_for_split_test('ep-s2', 'g-2', frame, 2000)!
+	unsafe {
+		*e2 = e2_v
+	}
+	ds.add_episode(e2)!
+	if _ := ds.verify_split_matches(&sum) {
+		assert false, 'stale split summary after add_episode must fail'
+	} else {
+		assert errors.code_of(err) == err_data_leakage
+		errors.destroy_error(err)
+	}
+}
+
+fn ds_writer_worker(ds_ptr &Dataset, worker_id int, count int, frame spatial.FrameId) {
+	mut ds := unsafe { &Dataset(ds_ptr) }
+	for i := 0; i < count; i++ {
+		idx := worker_id * 100 + i
+		eid := make_ds_indexed_id('conc-ep-', idx)
+		gid := make_ds_indexed_id('conc-g-', idx)
+		mut ep := &Episode{}
+		if ep_v := make_ep_for_split_test(eid, gid, frame, u64(1000 + idx)) {
+			unsafe {
+				*ep = ep_v
+			}
+			ds.add_episode(ep) or { errors.destroy_error(err) }
+			ep.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+		unsafe {
+			free(ep)
+			eid.free()
+			gid.free()
+		}
+	}
+}
+
+fn ds_reader_worker(ds_ptr &Dataset, iters int) {
+	mut ds := unsafe { &Dataset(ds_ptr) }
+	rule := SplitRule{
+		strategy:       .chronological_group_cut
+		seed:           7
+		train_bps:      5000
+		validation_bps: 2500
+		test_bps:       2500
+	}
+	for _ in 0 .. iters {
+		cnt := ds.episode_count()
+		if cnt > 0 {
+			mut ep := &Episode{}
+			if ep_v := ds.episode_at(cnt - 1) {
+				unsafe {
+					*ep = ep_v
+				}
+				ep.destroy()
+			} else {
+				errors.destroy_error(err)
+			}
+			unsafe { free(ep) }
+			if mut sp := ds.assign_splits(rule) {
+				sp.destroy()
+			} else {
+				errors.destroy_error(err)
+			}
+		}
+		time.sleep(100 * time.microsecond)
+	}
+}
+
+fn test_dataset_concurrent_spawn_access() ! {
+	mut m := &DatasetManifest{}
+	defer {
+		m.destroy()
+		unsafe { free(m) }
+	}
+	m_v := make_test_manifest(.internal, .internal_only, true, true)!
+	unsafe {
+		*m = m_v
+	}
+	mut ds := &Dataset{}
+	defer {
+		ds.destroy()
+		unsafe { free(ds) }
+	}
+	ds_v := new_dataset(DatasetConfig{
+		max_episodes:            128
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         3
+	}, m)!
+	unsafe {
+		*ds = ds_v
+	}
+	frame := spatial.new_frame_id('cam')!
+	t1 := spawn ds_writer_worker(ds, 1, 16, frame)
+	t2 := spawn ds_writer_worker(ds, 2, 16, frame)
+	t3 := spawn ds_reader_worker(ds, 20)
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	assert ds.episode_count() == 32
+	mut final_sp := ds.assign_splits(SplitRule{
+		strategy:       .chronological_group_cut
+		seed:           7
+		train_bps:      5000
+		validation_bps: 2500
+		test_bps:       2500
+	})!
+	defer {
+		final_sp.destroy()
+	}
+	verify_no_leakage(&final_sp)!
 }

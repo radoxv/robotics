@@ -163,8 +163,41 @@ fn append_frame_bytes(mut buf []u8, f spatial.FrameId) {
 	}
 }
 
-fn compute_calibration_digest(spec CalibrationSpec) inspect.Digest {
-	cap_needed := 256 + spec.calibration_id.len + spec.intrinsics.len * 8
+fn sensors_checked_add(a int, b int) !int {
+	if a < 0 || b < 0 || a > max_int - b {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'calibration digest buffer capacity overflow')
+	}
+	return a + b
+}
+
+fn compute_calibration_digest(spec CalibrationSpec) !inspect.Digest {
+	sf_name := spec.sensor_frame.name()
+	mf_name := spec.mount_frame.name()
+	defer {
+		unsafe {
+			sf_name.free()
+			mf_name.free()
+		}
+	}
+	// Exact checked preimage length preserving the v0.1.0 Calibration digest bytes:
+	// cal_id(8+len) + ver(8) + sensor_frame(8+len) + mount_frame(8+len) +
+	// extrinsic 7*f64(56) + intrinsics_len(8) + intrinsics(8*len) +
+	// domain(8) + domain_id(8) + timestamp_branch(9|17|1) + valid_for(8).
+	ts_bytes := if _ := spec.calibrated_at.monotonic_ns() {
+		9
+	} else if _ := spec.calibrated_at.wall() {
+		17
+	} else {
+		1
+	}
+	if spec.intrinsics.len > max_int / 8 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'calibration intrinsics length overflow')
+	}
+	mut cap_needed := sensors_checked_add(120, ts_bytes)!
+	cap_needed = sensors_checked_add(cap_needed, spec.calibration_id.len)!
+	cap_needed = sensors_checked_add(cap_needed, sf_name.len)!
+	cap_needed = sensors_checked_add(cap_needed, mf_name.len)!
+	cap_needed = sensors_checked_add(cap_needed, spec.intrinsics.len * 8)!
 	mut buf := []u8{cap: cap_needed}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
@@ -226,12 +259,12 @@ mut:
 // new_calibration validates spec, clones intrinsics, and computes its deterministic SHA-256 digest.
 pub fn new_calibration(spec CalibrationSpec) !Calibration {
 	spec.validate()!
+	dig := compute_calibration_digest(spec)!
 	mut intr := []f64{cap: spec.intrinsics.len}
 	unsafe { intr.flags.set(.noslices) }
 	for v in spec.intrinsics {
 		intr << v
 	}
-	dig := compute_calibration_digest(spec)
 	return Calibration{
 		state: &CalibrationState{
 			id_val:     spec.calibration_id.clone()
