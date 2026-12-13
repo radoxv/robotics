@@ -1,0 +1,98 @@
+drift = "0.3"
+id = "robotics-ros"
+intent = "Verify robotics.ros: non-RMW adapter boundary over wire.dds, canonical lossless SensorFrame publish/read round-trip, RxO QoS incompatibility rejection, codec.interop.AbiVersion enforcement, explicit lossy-conversion denial under .reject_lossy_conversion and disclosure under .allow_disclosed_loss, and closed lifecycle handling."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.ros"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["ros/ros.v"]
+
+[cases.honest-no-native-rmw-and-no-silent-loss-predicates]
+at = ["unit"]
+writes = []
+when.operation = "ros_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.canonical-adapter-lossless-pubsub-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "ros_canonical_roundtrip"
+when.text_arg = "scan-42"
+then.ok = true
+then.error_code = ""
+then.text_output = "scan-42"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.subscriber-rejects-rxo-incompatible-qos]
+at = ["unit"]
+writes = []
+when.operation = "ros_qos_incompatible"
+then.ok = false
+then.error_code = "221504"
+then.category = "conflict"
+
+[cases.node-rejects-zero-local-abi-version]
+at = ["unit"]
+writes = []
+when.operation = "ros_zero_local_abi"
+then.ok = false
+then.error_code = "221501"
+then.category = "invalid_input"
+
+[cases.node-rejects-incompatible-abi-version]
+at = ["unit"]
+writes = []
+when.operation = "ros_abi_incompatible"
+then.ok = false
+then.error_code = "221505"
+then.category = "conflict"
+
+[cases.lossy-conversion-denied-under-strict-policy]
+at = ["unit"]
+writes = []
+when.operation = "ros_lossy_denied"
+then.ok = false
+then.error_code = "221506"
+then.category = "conflict"
+
+[cases.lossy-conversion-disclosed-under-allow-policy]
+at = ["unit"]
+writes = []
+when.operation = "ros_lossy_disclosed"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 2
+
+[cases.node-rejects-non-canonical-namespace]
+at = ["unit"]
+writes = []
+when.operation = "ros_invalid_namespace"
+then.ok = false
+then.error_code = "221501"
+then.category = "invalid_input"
+
+[cases.publish-fails-closed-after-close]
+at = ["unit"]
+writes = []
+when.operation = "ros_publish_closed"
+then.ok = false
+then.error_code = "221508"
+then.category = "closed"
+
+[approval]
+behavior_ref = "dr2b:73bbdc6cef52"
+assurance_ref = "dr2a:f49b6f0c1766"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

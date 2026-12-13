@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "robotics-safety"
+intent = "Verify robotics.safety: non-controller and zero-bypass boundaries, fail-closed .unknown_fail_closed when unobserved or stale, emergency-stop non-permissiveness, security.policy explicit-deny dominance, .fault_latched retention until explicit monotonic reset, and tamper-evident security.AuditLog chaining."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.safety"
+writes = []
+reads = []
+indirect = ["robotics.v", "world/world.v"]
+
+[bind]
+code = ["safety/safety.v"]
+
+[cases.honest-non-controller-zero-bypass-predicates]
+at = ["unit"]
+writes = []
+when.operation = "safety_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.unobserved-supervisor-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "safety_unobserved_fail_closed"
+then.ok = true
+then.error_code = ""
+then.status = "unknown_fail_closed"
+then.bool_output = false
+
+[cases.ingest-status-requires-supervisor-capability]
+at = ["unit"]
+writes = []
+when.operation = "safety_ingest_unauthorized"
+then.ok = false
+then.error_code = "221409"
+then.category = "conflict"
+
+[cases.stale-supervisor-status-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "safety_stale_fail_closed"
+then.ok = true
+then.error_code = ""
+then.status = "unknown_fail_closed"
+then.bool_output = false
+
+[cases.nominal-fresh-and-policy-allow-permits-with-audit]
+at = ["unit"]
+writes = []
+when.operation = "safety_evaluate_allowed"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1
+
+[cases.policy-explicit-deny-overrides-nominal-supervisor]
+at = ["unit"]
+writes = []
+when.operation = "safety_policy_deny_dominates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.stale-world-denies-action-despite-nominal-supervisor]
+at = ["unit"]
+writes = []
+when.operation = "safety_stale_world_denies"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.estop-engaged-denies-even-when-policy-allows]
+at = ["unit"]
+writes = []
+when.operation = "safety_estop_denies"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.fault-latched-requires-explicit-reset]
+at = ["unit"]
+writes = []
+when.operation = "safety_fault_latched_blocks_ingest"
+then.ok = false
+then.error_code = "221406"
+then.category = "conflict"
+
+[cases.authorized-reset-clears-latched-fault]
+at = ["unit"]
+writes = []
+when.operation = "safety_reset_latched_ok"
+then.ok = true
+then.error_code = ""
+then.status = "nominal_observed"
+then.bool_output = true
+
+[cases.reject-non-monotonic-supervisor-timestamp]
+at = ["unit"]
+writes = []
+when.operation = "safety_non_monotonic_time"
+then.ok = false
+then.error_code = "221405"
+then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:4e1555e41d50"
+assurance_ref = "dr2a:d38879852374"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

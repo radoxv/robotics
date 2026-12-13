@@ -1,0 +1,99 @@
+drift = "0.3"
+id = "robotics-dataset"
+intent = "Verify robotics.dataset: zero cross-split group leakage, provenance and privacy enforcement on DatasetManifest (unredacted PII and public export rejected), explicit missing-sample markers in Episode, deterministic basis-point SplitRule, manifest round-trip encoding, and duplicate episode rejection."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.dataset"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["dataset/dataset.v"]
+
+[cases.honest-no-leakage-and-provenance-predicates]
+at = ["unit"]
+writes = []
+when.operation = "dataset_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.episode-preserves-present-and-missing-counts]
+at = ["unit"]
+writes = []
+when.operation = "dataset_episode_missing_marked"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.manifest-rejects-unredacted-pii]
+at = ["unit"]
+writes = []
+when.operation = "dataset_reject_unredacted_pii"
+then.ok = false
+then.error_code = "221204"
+then.category = "conflict"
+
+[cases.split-rule-rejects-basis-points-not-10000]
+at = ["unit"]
+writes = []
+when.operation = "dataset_reject_bad_bps"
+then.ok = false
+then.error_code = "221201"
+then.category = "invalid_input"
+
+[cases.assign-splits-keeps-shared-groups-leakage-free]
+at = ["unit"]
+writes = []
+when.operation = "dataset_group_split_no_leakage"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.verify-assignments-detects-cross-split-group-leakage]
+at = ["unit"]
+writes = []
+when.operation = "dataset_detect_leakage"
+then.ok = false
+then.error_code = "221205"
+then.category = "conflict"
+
+[cases.reject-duplicate-episode-id]
+at = ["unit"]
+writes = []
+when.operation = "dataset_duplicate_episode"
+then.ok = false
+then.error_code = "221206"
+then.category = "conflict"
+
+[cases.manifest-encode-decode-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "dataset_manifest_roundtrip"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.manifest-encode-undersized-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dataset_manifest_undersized"
+when.int_limit = 4
+then.ok = false
+then.error_code = "221209"
+then.category = "invalid_input"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:537fb936beba"
+assurance_ref = "dr2a:6690988ba79b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

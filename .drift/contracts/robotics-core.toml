@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "robotics-core"
+intent = "Verify root robotics module: zero physical actuation authority, explicit coordinate conventions, SE(3) point/pose transforms with strict frame and unit checks, absence-preserving JointState rejecting duplicates, digest-stamped SensorFrame copy_payload_into error atomicity, same-domain freshness monotonicity, and ClockSync delegation to wire.timesync."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["robotics.v"]
+
+[cases.no-physical-actuation-or-implicit-units]
+at = ["unit"]
+writes = []
+when.operation = "core_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+then.text_output = "0.1.0"
+
+[cases.transform-point-frame-and-unit-checked]
+at = ["unit"]
+writes = []
+when.operation = "core_transform_point_ok"
+when.num_input = 1.0
+when.num_arg = 2.0
+then.ok = true
+then.error_code = ""
+then.num_output = 3.0
+then.num_secondary = 4.0
+then.bool_output = true
+
+[cases.transform-point-rejects-frame-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "core_transform_point_frame_mismatch"
+then.ok = false
+then.error_code = "220004"
+then.category = "conflict"
+
+[cases.joint-state-preserves-absence-vs-zero]
+at = ["unit"]
+writes = []
+when.operation = "core_joint_state_absence"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.joint-state-rejects-duplicate-names]
+at = ["unit"]
+writes = []
+when.operation = "core_joint_state_duplicate"
+then.ok = false
+then.error_code = "220010"
+then.category = "conflict"
+
+[cases.sensor-frame-copy-into-undersized-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_sensor_frame_copy_undersized"
+when.int_limit = 2
+then.ok = false
+then.error_code = "220012"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.freshness-rejects-cross-domain]
+at = ["unit"]
+writes = []
+when.operation = "core_freshness_cross_domain"
+then.ok = false
+then.error_code = "220006"
+then.category = "conflict"
+
+[cases.freshness-rejects-stale-observation]
+at = ["unit"]
+writes = []
+when.operation = "core_freshness_stale"
+when.int_input = 1500
+when.int_limit = 1000
+then.ok = false
+then.error_code = "220007"
+then.category = "timeout"
+
+[cases.freshness-rejects-future-timestamp]
+at = ["unit"]
+writes = []
+when.operation = "core_freshness_future"
+then.ok = false
+then.error_code = "220009"
+then.category = "invalid_input"
+
+[cases.clock-sync-delegates-to-wire-timesync]
+at = ["unit"]
+writes = []
+when.operation = "core_clock_sync_locked"
+then.ok = true
+then.error_code = ""
+then.status = "locked"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:4374ae227ea1"
+assurance_ref = "dr2a:db4d236aca83"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

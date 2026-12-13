@@ -1,0 +1,100 @@
+drift = "0.3"
+id = "robotics-localization"
+intent = "Verify robotics.localization: non-global-convergence boundary, initial .unknown state, fresh .tracking transition, explicit .stale and .degraded and .lost transitions, frame/clock-domain enforcement, non-monotonic rejection, and offline ATE trajectory QualityReport evaluation."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.localization"
+writes = []
+reads = []
+indirect = ["robotics.v", "fusion/fusion.v", "mapping/mapping.v"]
+
+[bind]
+code = ["localization/localization.v"]
+
+[cases.honest-no-global-convergence-predicate]
+at = ["unit"]
+writes = []
+when.operation = "localization_honest_predicate"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.unobserved-localizer-reports-unknown]
+at = ["unit"]
+writes = []
+when.operation = "localization_initial_unknown"
+then.ok = true
+then.error_code = ""
+then.status = "unknown"
+then.bool_output = false
+
+[cases.fresh-pose-reports-tracking]
+at = ["unit"]
+writes = []
+when.operation = "localization_fresh_tracking"
+then.ok = true
+then.error_code = ""
+then.status = "tracking"
+then.bool_output = true
+
+[cases.expired-pose-transitions-to-stale]
+at = ["unit"]
+writes = []
+when.operation = "localization_stale_transition"
+then.ok = true
+then.error_code = ""
+then.status = "stale"
+
+[cases.high-uncertainty-pose-reports-degraded]
+at = ["unit"]
+writes = []
+when.operation = "localization_degraded_std"
+then.ok = true
+then.error_code = ""
+then.status = "degraded"
+
+[cases.explicit-mark-lost-transitions-to-lost]
+at = ["unit"]
+writes = []
+when.operation = "localization_mark_lost"
+then.ok = true
+then.error_code = ""
+then.status = "lost"
+
+[cases.reject-frame-mismatch-atomically]
+at = ["unit"]
+writes = []
+when.operation = "localization_frame_mismatch"
+then.ok = false
+then.error_code = "220804"
+then.category = "conflict"
+
+[cases.reject-non-monotonic-pose-timestamp]
+at = ["unit"]
+writes = []
+when.operation = "localization_non_monotonic"
+then.ok = false
+then.error_code = "220807"
+then.category = "conflict"
+
+[cases.offline-trajectory-evaluation-computes-ate]
+at = ["unit"]
+writes = []
+when.operation = "localization_eval_trajectory"
+when.num_input = 0.5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.num_output = 0.5
+then.num_secondary = 0.0
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:16d1a49ce382"
+assurance_ref = "dr2a:56a9a04fddbe"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

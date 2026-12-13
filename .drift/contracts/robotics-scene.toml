@@ -1,0 +1,105 @@
+drift = "0.3"
+id = "robotics-scene"
+intent = "Verify robotics.scene: non-renderer boundary, canonical asset sandboxing rejecting traversal and root escape, SHA-256 asset digest verification, bounded triangle Mesh validation, cyclic node rejection, unit enforcement, and immutable versioned SceneSnapshot isolation."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.scene"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["scene/scene.v"]
+
+[cases.honest-non-renderer-and-sandbox-predicates]
+at = ["unit"]
+writes = []
+when.operation = "scene_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.asset-ref-sandboxed-and-digest-verified]
+at = ["unit"]
+writes = []
+when.operation = "scene_asset_ref_ok"
+when.text_arg = "/assets/robot/arm.obj"
+then.ok = true
+then.error_code = ""
+then.text_output = "/assets/robot/arm.obj"
+then.bool_output = true
+
+[cases.asset-ref-rejects-path-traversal]
+at = ["unit"]
+writes = []
+when.operation = "scene_asset_sandbox_escape"
+when.text_arg = "/assets/../etc/passwd"
+then.ok = false
+then.error_code = "220204"
+then.category = "conflict"
+
+[cases.asset-ref-rejects-sibling-prefix-escape]
+at = ["unit"]
+writes = []
+when.operation = "scene_asset_sandbox_escape"
+when.text_arg = "/assets_evil/mesh.obj"
+then.ok = false
+then.error_code = "220204"
+then.category = "conflict"
+
+[cases.asset-verify-bytes-rejects-digest-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "scene_asset_digest_mismatch"
+then.ok = false
+then.error_code = "220205"
+then.category = "corrupt"
+
+[cases.mesh-rejects-out-of-bounds-triangle-index]
+at = ["unit"]
+writes = []
+when.operation = "scene_mesh_oob_index"
+then.ok = false
+then.error_code = "220203"
+then.category = "invalid_input"
+
+[cases.mesh-rejects-sandbox-vertex-limit]
+at = ["unit"]
+writes = []
+when.operation = "scene_mesh_vertex_limit"
+when.int_limit = 3
+then.ok = false
+then.error_code = "220209"
+then.category = "limit_exceeded"
+
+[cases.scene-upsert-rejects-node-cycle-atomically]
+at = ["unit"]
+writes = []
+when.operation = "scene_reject_node_cycle"
+then.ok = false
+then.error_code = "220207"
+then.category = "conflict"
+then.before_rev = 3
+then.after_rev = 3
+
+[cases.scene-snapshot-isolated-across-revisions]
+at = ["unit"]
+writes = []
+when.operation = "scene_snapshot_isolation"
+then.ok = true
+then.error_code = ""
+then.before_rev = 2
+then.after_rev = 3
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:8bf024ed8158"
+assurance_ref = "dr2a:e7ef28a11d5e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

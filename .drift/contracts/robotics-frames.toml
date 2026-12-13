@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "robotics-frames"
+intent = "Verify robotics.frames: acyclic TransformTree forest, rejection of cycles and multi-parent edges, LCA rigid composition, linear+SLERP interpolation strictly within [t0, t1], rejection of silent extrapolation, non-monotonic timestamp rejection, clock-domain separation, and conservative quality propagation."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.frames"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["frames/frames.v"]
+
+[cases.honest-no-silent-extrapolation-predicate]
+at = ["unit"]
+writes = []
+when.operation = "frames_honest_predicate"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.lca-composition-and-midpoint-interpolation]
+at = ["unit"]
+writes = []
+when.operation = "frames_lca_interpolate_mid"
+when.num_input = 2.0
+when.num_arg = 0.5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.num_output = 1.0
+then.num_secondary = 0.5
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.reject-cycle-edge-atomically]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_cycle"
+then.ok = false
+then.error_code = "220104"
+then.category = "conflict"
+then.before_rev = 2
+then.after_rev = 2
+
+[cases.reject-dual-parent-conflict]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_dual_parent"
+then.ok = false
+then.error_code = "220105"
+then.category = "conflict"
+then.before_rev = 1
+then.after_rev = 1
+
+[cases.reject-extrapolation-beyond-latest]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_extrapolation"
+then.ok = false
+then.error_code = "220107"
+then.category = "conflict"
+
+[cases.reject-non-monotonic-edge-timestamp]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_non_monotonic"
+then.ok = false
+then.error_code = "220109"
+then.category = "conflict"
+
+[cases.reject-cross-clock-domain-lookup]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_cross_domain"
+then.ok = false
+then.error_code = "220108"
+then.category = "conflict"
+
+[cases.reject-unit-mismatch-on-edge]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_unit_mismatch"
+then.ok = false
+then.error_code = "220110"
+then.category = "conflict"
+
+[cases.reject-stale-edge-exceeding-max-age]
+at = ["unit"]
+writes = []
+when.operation = "frames_reject_stale"
+then.ok = false
+then.error_code = "220112"
+then.category = "timeout"
+
+[cases.timed-transform-preserves-uncertainty]
+at = ["unit"]
+writes = []
+when.operation = "frames_uncertainty_roundtrip"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:c6d8fff3825b"
+assurance_ref = "dr2a:8e30474d8d4d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

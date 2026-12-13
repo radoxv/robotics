@@ -1,0 +1,108 @@
+drift = "0.3"
+id = "robotics-fusion"
+intent = "Verify robotics.fusion: explicit correlation policies (.independent_inverse_variance and conservative .covariance_intersection), missing-sample preservation (missing != zero), Mahalanobis outlier rejection and fail_on_outlier, unit/frame/clock-domain separation, and skew limits."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.fusion"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["fusion/fusion.v"]
+
+[cases.honest-no-implicit-uncorrelated-predicate]
+at = ["unit"]
+writes = []
+when.operation = "fusion_honest_predicate"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.independent-inverse-variance-reduces-variance]
+at = ["unit"]
+writes = []
+when.operation = "fusion_independent_ivw"
+when.num_input = 10.0
+when.num_arg = 12.0
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.num_output = 11.0
+then.num_secondary = 1.0
+then.bool_output = true
+
+[cases.covariance-intersection-is-conservative]
+at = ["unit"]
+writes = []
+when.operation = "fusion_covariance_intersection"
+when.num_input = 10.0
+when.num_arg = 12.0
+then.ok = true
+then.error_code = ""
+then.num_output = 11.0
+then.num_secondary = 2.0
+then.bool_output = true
+
+[cases.missing-samples-counted-not-zero-filled]
+at = ["unit"]
+writes = []
+when.operation = "fusion_missing_not_zero"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.num_output = 11.0
+then.bool_output = true
+
+[cases.mahalanobis-outlier-rejected-from-mean]
+at = ["unit"]
+writes = []
+when.operation = "fusion_outlier_rejected"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.num_output = 10.0
+then.bool_output = true
+
+[cases.fail-on-outlier-policy-rejects-call]
+at = ["unit"]
+writes = []
+when.operation = "fusion_fail_on_outlier"
+then.ok = false
+then.error_code = "220609"
+then.category = "conflict"
+
+[cases.reject-insufficient-usable-inputs]
+at = ["unit"]
+writes = []
+when.operation = "fusion_insufficient_inputs"
+when.int_limit = 2
+then.ok = false
+then.error_code = "220608"
+then.category = "invalid_input"
+
+[cases.reject-unit-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "fusion_unit_mismatch"
+then.ok = false
+then.error_code = "220605"
+then.category = "conflict"
+
+[cases.reject-skew-exceeded]
+at = ["unit"]
+writes = []
+when.operation = "fusion_skew_exceeded"
+then.ok = false
+then.error_code = "220607"
+then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:3e390ee4e117"
+assurance_ref = "dr2a:675d3d790a19"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

@@ -1,0 +1,104 @@
+drift = "0.3"
+id = "robotics-sensors"
+intent = "Verify robotics.sensors: capability-gated sensor reads via bound CapabilityRegistry, monotonic sequence checks, calibration expiry enforcement under .require_valid_calibration and quality downgrade under .allow_degraded_uncertain, monotonic calibration version updates, and payload ceiling enforcement."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.sensors"
+writes = []
+reads = []
+indirect = ["robotics.v", "frames/frames.v"]
+
+[bind]
+code = ["sensors/sensors.v"]
+
+[cases.honest-no-direct-hardware-predicates]
+at = ["unit"]
+writes = []
+when.operation = "sensors_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.authorized-read-preserves-calibration-and-payload]
+at = ["unit"]
+writes = []
+when.operation = "sensors_read_ok"
+when.text_arg = "lidar-ok"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.text_output = "lidar-ok"
+then.bool_output = false
+
+[cases.read-denied-without-read-capability]
+at = ["unit"]
+writes = []
+when.operation = "sensors_read_unauthorized"
+then.ok = false
+then.error_code = "220404"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.update-calibration-denied-without-write-capability]
+at = ["unit"]
+writes = []
+when.operation = "sensors_cal_update_unauthorized"
+then.ok = false
+then.error_code = "220404"
+then.category = "conflict"
+then.before_rev = 1
+then.after_rev = 1
+
+[cases.expired-calibration-fails-under-strict-policy]
+at = ["unit"]
+writes = []
+when.operation = "sensors_expired_cal_strict"
+then.ok = false
+then.error_code = "220405"
+then.category = "timeout"
+
+[cases.expired-calibration-downgrades-under-degraded-policy]
+at = ["unit"]
+writes = []
+when.operation = "sensors_expired_cal_degraded"
+then.ok = true
+then.error_code = ""
+then.status = "uncertain"
+then.bool_output = true
+
+[cases.update-calibration-rejects-version-regression]
+at = ["unit"]
+writes = []
+when.operation = "sensors_cal_regression"
+then.ok = false
+then.error_code = "220406"
+then.category = "conflict"
+then.before_rev = 2
+then.after_rev = 2
+
+[cases.read-rejects-non-monotonic-sequence]
+at = ["unit"]
+writes = []
+when.operation = "sensors_seq_regression"
+then.ok = false
+then.error_code = "220409"
+then.category = "conflict"
+
+[cases.read-rejects-oversized-driver-payload]
+at = ["unit"]
+writes = []
+when.operation = "sensors_payload_limit"
+when.int_limit = 8
+then.ok = false
+then.error_code = "220410"
+then.category = "limit_exceeded"
+
+[approval]
+behavior_ref = "dr2b:a51176a87d76"
+assurance_ref = "dr2a:b4b9b13d39e6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

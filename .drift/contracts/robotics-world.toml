@@ -1,0 +1,102 @@
+drift = "0.3"
+id = "robotics-world"
+intent = "Verify robotics.world: zero fabrication of missing entities, strict separation of verified WorldFacts from probabilistic WorldEstimates, scene snapshot ingestion, perception ingestion exclusively into estimates, clock-domain and staleness enforcement, and monotonic digested WorldSnapshots."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.world"
+writes = []
+reads = []
+indirect = ["robotics.v", "scene/scene.v", "perception/perception.v", "localization/localization.v"]
+
+[bind]
+code = ["world/world.v"]
+
+[cases.honest-no-fabrication-and-no-merge-predicates]
+at = ["unit"]
+writes = []
+when.operation = "world_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.scene-sync-populates-static-facts-only]
+at = ["unit"]
+writes = []
+when.operation = "world_sync_scene_facts"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+
+[cases.scene-sync-rejects-convention-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "world_scene_convention_mismatch"
+then.ok = false
+then.error_code = "220903"
+then.category = "invalid_input"
+
+[cases.perception-ingests-only-into-estimates]
+at = ["unit"]
+writes = []
+when.operation = "world_ingest_perception_estimates"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+then.text_output = "det-1"
+
+[cases.reject-probabilistic-origin-as-observed-fact]
+at = ["unit"]
+writes = []
+when.operation = "world_reject_estimate_as_fact"
+then.ok = false
+then.error_code = "220906"
+then.category = "conflict"
+
+[cases.missing-entities-preserved-explicitly]
+at = ["unit"]
+writes = []
+when.operation = "world_missing_entity_marked"
+when.text_arg = "forklift-7"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.text_output = "forklift-7"
+then.bool_output = false
+
+[cases.reject-cross-clock-domain-observation]
+at = ["unit"]
+writes = []
+when.operation = "world_clock_domain_mismatch"
+then.ok = false
+then.error_code = "220904"
+then.category = "conflict"
+
+[cases.reject-stale-observation]
+at = ["unit"]
+writes = []
+when.operation = "world_stale_observation"
+then.ok = false
+then.error_code = "220905"
+then.category = "timeout"
+
+[cases.snapshot-revision-monotonic-and-digested]
+at = ["unit"]
+writes = []
+when.operation = "world_snapshot_revision_digest"
+then.ok = true
+then.error_code = ""
+then.before_rev = 1
+then.after_rev = 3
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:1bff7cef2564"
+assurance_ref = "dr2a:904eb4beab3b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

@@ -1,0 +1,98 @@
+drift = "0.3"
+id = "robotics-model"
+intent = "Verify robotics.model: descriptive-only kinematic trees (no joint commands), ModelRef SHA-256 digest enforcement, bounded DTD-rejecting URDF-subset parser, inertia triangle inequality validation, cycle rejection, static TransformTree export, and JointState limit checking."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.model"
+writes = []
+reads = []
+indirect = ["robotics.v", "frames/frames.v"]
+
+[bind]
+code = ["model/model.v"]
+
+[cases.honest-no-command-no-script-predicates]
+at = ["unit"]
+writes = []
+when.operation = "model_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.parse-valid-urdf-subset-and-export-frames]
+at = ["unit"]
+writes = []
+when.operation = "model_parse_and_export_frames"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.num_output = 0.5
+
+[cases.parser-rejects-doctype-injection]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_dtd"
+then.ok = false
+then.error_code = "220304"
+then.category = "corrupt"
+
+[cases.parser-rejects-digest-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_digest_mismatch"
+then.ok = false
+then.error_code = "220305"
+then.category = "corrupt"
+
+[cases.parser-rejects-oversized-payload]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_oversized"
+when.int_limit = 64
+then.ok = false
+then.error_code = "220309"
+then.category = "limit_exceeded"
+
+[cases.reject-kinematic-cycle]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_cycle"
+then.ok = false
+then.error_code = "220306"
+then.category = "conflict"
+
+[cases.reject-inertia-violating-triangle-inequality]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_bad_inertia"
+then.ok = false
+then.error_code = "220303"
+then.category = "invalid_input"
+
+[cases.reject-zero-value-joint-limits]
+at = ["unit"]
+writes = []
+when.operation = "model_reject_unset_limits"
+then.ok = false
+then.error_code = "220303"
+then.category = "invalid_input"
+
+[cases.validate-joint-state-rejects-out-of-limits]
+at = ["unit"]
+writes = []
+when.operation = "model_joint_out_of_limits"
+when.num_input = 5.0
+then.ok = false
+then.error_code = "220310"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:95c8025654e4"
+assurance_ref = "dr2a:3726b07f0f46"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z

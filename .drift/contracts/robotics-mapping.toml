@@ -1,0 +1,104 @@
+drift = "0.3"
+id = "robotics-mapping"
+intent = "Verify robotics.mapping: non-planner boundary, strict .unknown vs .free occupancy initialization and conservation, RAM limit enforcement before allocation, log-odds thresholding, PointCloud bounds and error-atomic rigid transform_into, and stale map/cloud rejection."
+
+[use]
+profile = "robotics-api@1"
+
+[scope]
+surface = "robotics.mapping"
+writes = []
+reads = []
+indirect = ["robotics.v"]
+
+[bind]
+code = ["mapping/mapping.v"]
+
+[cases.honest-no-planning-and-unknown-distinct-predicates]
+at = ["unit"]
+writes = []
+when.operation = "mapping_honest_predicates"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.fresh-occupancy-map-all-unknown-not-free]
+at = ["unit"]
+writes = []
+when.operation = "mapping_initial_all_unknown"
+when.int_input = 4
+when.int_arg = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 16
+then.int_secondary = 0
+
+[cases.reject-grid-one-byte-under-abi-ram-budget]
+at = ["unit"]
+writes = []
+when.operation = "mapping_ram_limit_exceeded"
+when.int_input = 4
+when.int_arg = 4
+then.ok = false
+then.error_code = "220705"
+then.category = "limit_exceeded"
+
+[cases.log-odds-updates-preserve-cell-conservation]
+at = ["unit"]
+writes = []
+when.operation = "mapping_log_odds_conservation"
+then.ok = true
+then.error_code = ""
+then.int_output = 16
+then.status = "occupied:free"
+then.bool_output = true
+
+[cases.point-cloud-integration-marks-occupied-cells]
+at = ["unit"]
+writes = []
+when.operation = "mapping_integrate_cloud_ok"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+
+[cases.point-cloud-integration-rejects-frame-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "mapping_cloud_frame_mismatch"
+then.ok = false
+then.error_code = "220706"
+then.category = "conflict"
+
+[cases.point-cloud-transform-into-undersized-atomic]
+at = ["unit"]
+writes = []
+when.operation = "mapping_cloud_transform_undersized"
+when.int_limit = 1
+then.ok = false
+then.error_code = "220711"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.snapshot-rejects-stale-map]
+at = ["unit"]
+writes = []
+when.operation = "mapping_snapshot_stale"
+then.ok = false
+then.error_code = "220708"
+then.category = "timeout"
+
+[cases.reject-out-of-bounds-cell-access]
+at = ["unit"]
+writes = []
+when.operation = "mapping_cell_oob"
+when.int_input = 99
+then.ok = false
+then.error_code = "220704"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:8db0b48f49d7"
+assurance_ref = "dr2a:74f3824b8de9"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T08:40:03Z
