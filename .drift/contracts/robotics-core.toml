@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["robotics.v"]
+code = ["robotics.v", "v.mod"]
 
 [cases.no-physical-actuation-or-implicit-units]
 at = ["unit"]
@@ -22,7 +22,7 @@ then.ok = true
 then.error_code = ""
 then.bool_output = false
 then.bool_secondary = false
-then.text_output = "0.1.0"
+then.text_output = "version_parity_ok"
 
 [cases.transform-point-frame-and-unit-checked]
 at = ["unit"]
@@ -107,7 +107,7 @@ then.status = "locked"
 then.bool_output = true
 
 [approval]
-behavior_ref = "dr2b:4374ae227ea1"
+behavior_ref = "dr2b:0598ee3d4efb"
 assurance_ref = "dr2a:db4d236aca83"
 by = "Lukasz Radkiewicz"
-at = 2026-12-13T08:40:03Z
+at = 2026-12-13T17:06:25Z
