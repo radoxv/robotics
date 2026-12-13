@@ -300,8 +300,15 @@ fn test_replay_domain_order_limit_and_close() ! {
 	}
 }
 
+fn make_test_temp_journal_path(prefix string) string {
+	td := os.temp_dir()
+	path := '${td}${os.path_separator}${prefix}_${os.getpid()}.jrn'
+	unsafe { td.free() }
+	return path
+}
+
 fn test_replay_file_tamper_and_corrupt_detection() ! {
-	path := '.build/w2c-lsan/robotics_replay_test_${os.getpid()}.jrn'
+	path := make_test_temp_journal_path('robotics_replay_test')
 	defer {
 		if os.exists(path) {
 			os.rm(path) or { errors.destroy_error(err) }
@@ -476,7 +483,7 @@ fn test_replay_digest_only_auth_and_timestamps_and_hmac_splice() ! {
 	assert rep.is_digest_verified()
 
 	// 2. File reopen with .wall_utc continues enforcing monotonic time order on subsequent appends.
-	wpath := '.build/w2c-lsan/robotics_replay_wall_${os.getpid()}.jrn'
+	wpath := make_test_temp_journal_path('robotics_replay_wall')
 	defer {
 		if os.exists(wpath) {
 			os.rm(wpath) or { errors.destroy_error(err) }
@@ -555,7 +562,7 @@ fn test_replay_digest_only_auth_and_timestamps_and_hmac_splice() ! {
 	defer {
 		unsafe { key.free() }
 	}
-	apath := '.build/w2c-lsan/robotics_replay_splice_${os.getpid()}.jrn'
+	apath := make_test_temp_journal_path('robotics_replay_splice')
 	defer {
 		if os.exists(apath) {
 			os.rm(apath) or { errors.destroy_error(err) }

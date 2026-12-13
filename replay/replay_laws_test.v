@@ -161,8 +161,15 @@ fn test_law_authenticated_roundtrip_and_zero_effects() ! {
 	check_law_cursor_roundtrip(ctx, mut rec, wall, expected_digests)!
 }
 
+fn make_law_temp_journal_path(prefix string) string {
+	td := os.temp_dir()
+	path := '${td}${os.path_separator}${prefix}_${os.getpid()}.jrn'
+	unsafe { td.free() }
+	return path
+}
+
 fn test_law_hmac_tamper_never_advances_or_returns_eof() ! {
-	path := '.build/w2c-lsan/robotics_replay_law_${os.getpid()}.jrn'
+	path := make_law_temp_journal_path('robotics_replay_law')
 	defer {
 		if os.exists(path) {
 			os.rm(path) or { errors.destroy_error(err) }
