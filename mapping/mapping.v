@@ -174,13 +174,38 @@ pub fn (r &MapRef) memory_bytes() u64 {
 
 // is_fresh_at reports whether r is within its max_age at now in the same clock domain.
 pub fn (r &MapRef) is_fresh_at(now provenance.SampleTime) !bool {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'map ref is uninitialized')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if !r.updated_val.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	age := r.updated_val.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'map ref updated_at is in the future relative to now')
+	}
+	return i64(age) <= i64(r.max_age_val)
 }
 
 // clone returns an independent owned copy of r.
 pub fn (r &MapRef) clone() MapRef {
-	return MapRef{}
+	if !r.initialized {
+		return MapRef{}
+	}
+	return MapRef{
+		id_val:      r.id_val.clone()
+		rev_val:     r.rev_val
+		frame_val:   r.frame_val
+		unit_val:    r.unit_val
+		updated_val: r.updated_val
+		max_age_val: r.max_age_val
+		digest_val:  r.digest_val
+		mem_bytes:   r.mem_bytes
+		initialized: true
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
@@ -252,9 +277,15 @@ pub fn (v &OccupancyView) origin() (f64, f64) {
 
 // cell_to_world returns the world center (wx, wy) of in-bounds cell (gx, gy).
 pub fn (v &OccupancyView) cell_to_world(gx int, gy int) !(f64, f64) {
-	_ = gx
-	_ = gy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !v.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy view is uninitialized')
+	}
+	if gx < 0 || gx >= v.width_val || gy < 0 || gy >= v.height_val {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell coordinates out of bounds')
+	}
+	wx := v.origin_x + (f64(gx) + 0.5) * v.res_val
+	wy := v.origin_y + (f64(gy) + 0.5) * v.res_val
+	return wx, wy
 }
 
 // revision returns v's state.Revision.
@@ -269,27 +300,76 @@ pub fn (v &OccupancyView) digest() inspect.Digest {
 
 // cell_at returns the CellState at grid coordinates (gx, gy).
 pub fn (v &OccupancyView) cell_at(gx int, gy int) !CellState {
-	_ = gx
-	_ = gy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !v.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy view is uninitialized')
+	}
+	if gx < 0 || gx >= v.width_val || gy < 0 || gy >= v.height_val {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell coordinates out of bounds')
+	}
+	return v.cells[gy * v.width_val + gx]
 }
 
 // world_to_cell converts world coordinates (wx, wy) in v's unit to grid indices (gx, gy).
 pub fn (v &OccupancyView) world_to_cell(wx f64, wy f64) !(int, int) {
-	_ = wx
-	_ = wy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !v.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy view is uninitialized')
+	}
+	if !math.is_finite(wx) || !math.is_finite(wy) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'world coordinates must be finite')
+	}
+	fx := math.floor((wx - v.origin_x) / v.res_val)
+	fy := math.floor((wy - v.origin_y) / v.res_val)
+	if !math.is_finite(fx) || !math.is_finite(fy) || fx < 0.0 || fy < 0.0
+		|| fx >= f64(v.width_val) || fy >= f64(v.height_val) {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'world coordinates out of grid bounds')
+	}
+	gx := int(fx)
+	gy := int(fy)
+	if gx < 0 || gx >= v.width_val || gy < 0 || gy >= v.height_val {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'world coordinates out of grid bounds')
+	}
+	return gx, gy
 }
 
 // counts returns the exact OccupancyCounts partition across all width * height cells.
 pub fn (v &OccupancyView) counts() OccupancyCounts {
-	return OccupancyCounts{}
+	if !v.initialized {
+		return OccupancyCounts{}
+	}
+	mut unk := 0
+	mut fre := 0
+	mut occ := 0
+	for c in v.cells {
+		match c {
+			.unknown { unk++ }
+			.free { fre++ }
+			.occupied { occ++ }
+			.unset {}
+		}
+	}
+	return OccupancyCounts{
+		unknown:  unk
+		free:     fre
+		occupied: occ
+	}
 }
 
 // is_fresh_at reports whether v is within max_age at now in the same clock domain.
 pub fn (v &OccupancyView) is_fresh_at(now provenance.SampleTime) !bool {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !v.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy view is uninitialized')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if !v.updated_val.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	age := v.updated_val.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'occupancy view updated_at is in the future relative to now')
+	}
+	return i64(age) <= i64(v.max_age_val)
 }
 
 // destroy releases owned cells and strings idempotently under -gc none.
@@ -353,12 +433,50 @@ mut:
 	intensities []f32
 }
 
+fn units_equal_exact(a units.Unit, b units.Unit) bool {
+	return a.dimension().equals(b.dimension()) && a.scale() == b.scale()
+}
+
 // new_point_cloud allocates a bounded empty PointCloud.
 pub fn new_point_cloud(cfg PointCloudConfig, observed_at provenance.SampleTime, qual quality.Quality) !PointCloud {
 	cfg.validate()!
-	_ = observed_at
-	_ = qual
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !observed_at.is_valid() || !qual.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid observed_at or quality for point cloud')
+	}
+	per_pt := if cfg.with_intensities {
+		u64(sizeof(f64) * 3 + sizeof(f32))
+	} else {
+		u64(sizeof(f64) * 3)
+	}
+	mem_bytes := u64(cfg.max_points) * per_pt
+	mut xs := []f64{cap: cfg.max_points}
+	mut ys := []f64{cap: cfg.max_points}
+	mut zs := []f64{cap: cfg.max_points}
+	unsafe {
+		xs.flags.set(.noslices)
+		ys.flags.set(.noslices)
+		zs.flags.set(.noslices)
+	}
+	mut intensities := []f32{}
+	if cfg.with_intensities {
+		intensities = []f32{cap: cfg.max_points}
+		unsafe { intensities.flags.set(.noslices) }
+	}
+	return PointCloud{
+		frame_val:   cfg.frame
+		unit_val:    cfg.unit
+		obs_at:      observed_at
+		qual_val:    qual
+		max_pts:     cfg.max_points
+		max_age_val: cfg.max_age
+		has_int:     cfg.with_intensities
+		mem_bytes:   mem_bytes
+		initialized: true
+		xs:          xs
+		ys:          ys
+		zs:          zs
+		intensities: intensities
+	}
 }
 
 // is_valid reports whether pc is initialized and not destroyed.
@@ -398,35 +516,156 @@ pub fn (pc &PointCloud) memory_bytes() u64 {
 
 // push_point appends a finite 3D point (and intensity when enabled), failing atomically on overflow or NaN.
 pub fn (mut pc PointCloud) push_point(x f64, y f64, z f64, intensity f32) ! {
-	_ = x
-	_ = y
-	_ = z
-	_ = intensity
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pc.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if !math.is_finite(x) || !math.is_finite(y) || !math.is_finite(z)
+		|| (pc.has_int && !math.is_finite(f64(intensity))) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'point coordinates and intensity must be finite')
+	}
+	if pc.xs.len >= pc.max_pts {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'point cloud capacity exceeded')
+	}
+	pc.xs << x
+	pc.ys << y
+	pc.zs << z
+	if pc.has_int {
+		pc.intensities << intensity
+	}
 }
 
 // point_at returns the geometry.Point3 at index.
 pub fn (pc &PointCloud) point_at(index int) !geometry.Point3 {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pc.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if index < 0 || index >= pc.xs.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'point index out of bounds')
+	}
+	return geometry.new_point3(pc.xs[index], pc.ys[index], pc.zs[index], pc.unit_val)!
 }
 
 // bounds returns the axis-aligned geometry.Bounds3 enclosing all points in pc.
 pub fn (pc &PointCloud) bounds() !geometry.Bounds3 {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pc.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if pc.xs.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'cannot compute bounds of empty point cloud')
+	}
+	mut min_x := pc.xs[0]
+	mut max_x := pc.xs[0]
+	mut min_y := pc.ys[0]
+	mut max_y := pc.ys[0]
+	mut min_z := pc.zs[0]
+	mut max_z := pc.zs[0]
+	for i := 1; i < pc.xs.len; i++ {
+		if pc.xs[i] < min_x {
+			min_x = pc.xs[i]
+		}
+		if pc.xs[i] > max_x {
+			max_x = pc.xs[i]
+		}
+		if pc.ys[i] < min_y {
+			min_y = pc.ys[i]
+		}
+		if pc.ys[i] > max_y {
+			max_y = pc.ys[i]
+		}
+		if pc.zs[i] < min_z {
+			min_z = pc.zs[i]
+		}
+		if pc.zs[i] > max_z {
+			max_z = pc.zs[i]
+		}
+	}
+	return geometry.new_bounds3(min_x, min_y, min_z, max_x, max_y, max_z, pc.unit_val)!
 }
 
 // is_fresh_at reports whether pc is within max_age at now in the same clock domain.
 pub fn (pc &PointCloud) is_fresh_at(now provenance.SampleTime) !bool {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pc.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if !pc.obs_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	age := pc.obs_at.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'point cloud observed_at is in the future relative to now')
+	}
+	return i64(age) <= i64(pc.max_age_val)
 }
 
 // transform_into transforms all points in pc by tr into dst atomically, returning points written.
 pub fn (pc &PointCloud) transform_into(tr spatial.Transform, mut dst PointCloud) !int {
-	_ = tr
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pc.initialized || !dst.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if !tr.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'transform is invalid')
+	}
+	if !tr.child_frame().equals(pc.frame_val) || !tr.parent_frame().equals(dst.frame_val) {
+		return errors.new_literal(err_frame_mismatch, .conflict, 'transform frames do not match source and destination point clouds')
+	}
+	if !units_equal_exact(tr.unit(), pc.unit_val) || !units_equal_exact(dst.unit_val, pc.unit_val) {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'unit mismatch in point cloud transform')
+	}
+	n := pc.xs.len
+	if dst.cap() < n {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination point cloud capacity too small')
+	}
+	mut tmp_x := []f64{len: n, cap: n}
+	mut tmp_y := []f64{len: n, cap: n}
+	mut tmp_z := []f64{len: n, cap: n}
+	mut tmp_int := []f32{}
+	unsafe {
+		tmp_x.flags.set(.noslices)
+		tmp_y.flags.set(.noslices)
+		tmp_z.flags.set(.noslices)
+	}
+	if dst.has_int {
+		tmp_int = []f32{len: n, cap: n}
+		unsafe { tmp_int.flags.set(.noslices) }
+	}
+	defer {
+		unsafe {
+			tmp_x.free()
+			tmp_y.free()
+			tmp_z.free()
+			tmp_int.free()
+		}
+	}
+	for i := 0; i < n; i++ {
+		pt := geometry.new_point3(pc.xs[i], pc.ys[i], pc.zs[i], pc.unit_val)!
+		tpt := tr.apply_point(pt, pc.frame_val)!
+		tmp_x[i] = tpt.x()
+		tmp_y[i] = tpt.y()
+		tmp_z[i] = tpt.z()
+		if dst.has_int {
+			tmp_int[i] = if pc.has_int { pc.intensities[i] } else { f32(0.0) }
+		}
+	}
+	dst.xs.clear()
+	dst.ys.clear()
+	dst.zs.clear()
+	if dst.has_int {
+		dst.intensities.clear()
+	}
+	for i := 0; i < n; i++ {
+		dst.xs << tmp_x[i]
+		dst.ys << tmp_y[i]
+		dst.zs << tmp_z[i]
+		if dst.has_int {
+			dst.intensities << tmp_int[i]
+		}
+	}
+	dst.obs_at = pc.obs_at
+	dst.qual_val = pc.qual_val
+	return n
 }
 
 // destroy releases owned coordinate buffers idempotently under -gc none.
@@ -466,10 +705,43 @@ mut:
 // new_occupancy_map allocates a bounded OccupancyMap with every cell initialized to .unknown.
 pub fn new_occupancy_map(cfg OccupancyGridConfig, initial_time provenance.SampleTime) !OccupancyMap {
 	cfg.validate()!
-	_ = initial_time
+	if !initial_time.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid initial_time for occupancy map')
+	}
 	_ = robotics.version
-	_ = cspatial.morton2(0, 0)
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mem := required_grid_bytes(cfg.width, cfg.height)!
+	total := cfg.width * cfg.height
+	mut cells := []CellState{len: total, cap: total, init: CellState.unknown}
+	unsafe { cells.flags.set(.noslices) }
+	mut log_odds := []f32{len: total, cap: total, init: f32(0.0)}
+	unsafe { log_odds.flags.set(.noslices) }
+	cloned_cfg := OccupancyGridConfig{
+		map_id:             cfg.map_id.clone()
+		frame:              cfg.frame
+		unit:               cfg.unit
+		width:              cfg.width
+		height:             cfg.height
+		resolution:         cfg.resolution
+		origin_x:           cfg.origin_x
+		origin_y:           cfg.origin_y
+		max_memory_bytes:   cfg.max_memory_bytes
+		max_age:            cfg.max_age
+		occupied_threshold: cfg.occupied_threshold
+		free_threshold:     cfg.free_threshold
+	}
+	mut st := &OccupancyMapState{
+		cfg:        cloned_cfg
+		mem_bytes:  mem
+		rev:        state.new_revision(1)
+		updated_at: initial_time
+		has_time:   true
+		cells:      cells
+		log_odds:   log_odds
+	}
+	st.mtx.init()
+	return OccupancyMap{
+		state: st
+	}
 }
 
 // is_valid reports whether m is initialized and not destroyed.
@@ -477,47 +749,263 @@ pub fn (m &OccupancyMap) is_valid() bool {
 	return m.state != unsafe { nil }
 }
 
+fn clamp_log_odds(v f64) f64 {
+	if v < -20.0 {
+		return -20.0
+	}
+	if v > 20.0 {
+		return 20.0
+	}
+	return v
+}
+
+fn classify_log_odds(lo f64, cfg OccupancyGridConfig) CellState {
+	p := 1.0 / (1.0 + math.exp(-lo))
+	if p >= cfg.occupied_threshold {
+		return .occupied
+	}
+	if p <= cfg.free_threshold {
+		return .free
+	}
+	return .unknown
+}
+
+fn compute_map_digest(st &OccupancyMapState) inspect.Digest {
+	id_bytes := st.cfg.map_id.bytes()
+	defer {
+		unsafe { id_bytes.free() }
+	}
+	total_len := id_bytes.len + 16 + st.cells.len
+	mut buf := []u8{cap: total_len}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	for b in id_bytes {
+		buf << b
+	}
+	rev_v := st.rev.value()
+	for shift := 0; shift < 8; shift++ {
+		buf << u8((rev_v >> (shift * 8)) & 0xff)
+	}
+	w_u := u32(st.cfg.width)
+	h_u := u32(st.cfg.height)
+	for shift := 0; shift < 4; shift++ {
+		buf << u8((w_u >> (shift * 8)) & 0xff)
+	}
+	for shift := 0; shift < 4; shift++ {
+		buf << u8((h_u >> (shift * 8)) & 0xff)
+	}
+	for c in st.cells {
+		buf << u8(c)
+	}
+	return inspect.sha256_bytes(buf)
+}
+
 // set_cell_state updates cell (gx, gy) to st (rejecting .unset) and advances revision.
 pub fn (mut m OccupancyMap) set_cell_state(gx int, gy int, st CellState, at provenance.SampleTime) !state.Revision {
-	_ = gx
-	_ = gy
-	_ = st
-	_ = at
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map is uninitialized')
+	}
+	if st == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'cell state must not be unset')
+	}
+	if !at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid timestamp')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	if gx < 0 || gx >= m.state.cfg.width || gy < 0 || gy >= m.state.cfg.height {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell coordinates out of bounds')
+	}
+	if m.state.has_time && !m.state.updated_at.same_domain(at) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	next_rev := m.state.rev.next()!
+	idx := gy * m.state.cfg.width + gx
+	occ := m.state.cfg.occupied_threshold
+	fre := m.state.cfg.free_threshold
+	m.state.cells[idx] = st
+	m.state.log_odds[idx] = match st {
+		.unset { f32(0.0) }
+		.unknown { f32(0.0) }
+		.free { f32(clamp_log_odds(math.log(fre / (1.0 - fre)) - 1.0)) }
+		.occupied { f32(clamp_log_odds(math.log(occ / (1.0 - occ)) + 1.0)) }
+	}
+	m.state.rev = next_rev
+	m.state.updated_at = at
+	m.state.has_time = true
+	return m.state.rev
 }
 
 // update_cell_log_odds applies a finite log-odds delta to cell (gx, gy) and updates its thresholded CellState.
 pub fn (mut m OccupancyMap) update_cell_log_odds(gx int, gy int, delta f32, at provenance.SampleTime) !CellState {
-	_ = gx
-	_ = gy
-	_ = delta
-	_ = at
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map is uninitialized')
+	}
+	if !math.is_finite(f64(delta)) || !at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'log-odds delta must be finite and timestamp valid')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	if gx < 0 || gx >= m.state.cfg.width || gy < 0 || gy >= m.state.cfg.height {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell coordinates out of bounds')
+	}
+	if m.state.has_time && !m.state.updated_at.same_domain(at) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	next_rev := m.state.rev.next()!
+	idx := gy * m.state.cfg.width + gx
+	lo := clamp_log_odds(f64(m.state.log_odds[idx]) + f64(delta))
+	m.state.log_odds[idx] = f32(lo)
+	new_st := classify_log_odds(lo, m.state.cfg)
+	m.state.cells[idx] = new_st
+	m.state.rev = next_rev
+	m.state.updated_at = at
+	m.state.has_time = true
+	return new_st
 }
 
 // integrate_point_cloud marks in-bounds points from cloud as occupied after verifying frame, unit, and freshness.
 pub fn (mut m OccupancyMap) integrate_point_cloud(cloud &PointCloud, now provenance.SampleTime) !int {
-	_ = cloud
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } || cloud == unsafe { nil } || !cloud.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map or point cloud is uninitialized')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if !cloud.frame_val.equals(m.state.cfg.frame) {
+		return errors.new_literal(err_frame_mismatch, .conflict, 'point cloud frame mismatches occupancy map frame')
+	}
+	if !units_equal_exact(cloud.unit_val, m.state.cfg.unit) {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'point cloud unit mismatches occupancy map unit')
+	}
+	if !cloud.obs_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'point cloud clock domain mismatch')
+	}
+	fresh := cloud.is_fresh_at(now)!
+	if !fresh {
+		return errors.new_literal(err_stale_map, .timeout, 'point cloud is stale')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	if m.state.has_time && !m.state.updated_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'occupancy map clock domain mismatch')
+	}
+	next_rev := m.state.rev.next()!
+	mut updated := 0
+	for i := 0; i < cloud.xs.len; i++ {
+		fx := math.floor((cloud.xs[i] - m.state.cfg.origin_x) / m.state.cfg.resolution)
+		fy := math.floor((cloud.ys[i] - m.state.cfg.origin_y) / m.state.cfg.resolution)
+		if !math.is_finite(fx) || !math.is_finite(fy) || fx < 0.0 || fy < 0.0
+			|| fx >= f64(m.state.cfg.width) || fy >= f64(m.state.cfg.height) {
+			continue
+		}
+		gx := int(fx)
+		gy := int(fy)
+		if gx < 0 || gx >= m.state.cfg.width || gy < 0 || gy >= m.state.cfg.height {
+			continue
+		}
+		idx := gy * m.state.cfg.width + gx
+		lo := clamp_log_odds(f64(m.state.log_odds[idx]) + 2.0)
+		m.state.log_odds[idx] = f32(lo)
+		m.state.cells[idx] = classify_log_odds(lo, m.state.cfg)
+		updated++
+	}
+	m.state.rev = next_rev
+	m.state.updated_at = now
+	m.state.has_time = true
+	return updated
 }
 
 // morton_key computes the 2D Morton Z-order spatial key for in-bounds cell (gx, gy) via collections.spatial.
 pub fn (mut m OccupancyMap) morton_key(gx int, gy int) !u64 {
-	_ = gx
-	_ = gy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map is uninitialized')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	if gx < 0 || gx >= m.state.cfg.width || gy < 0 || gy >= m.state.cfg.height {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell coordinates out of bounds')
+	}
+	return cspatial.morton2(u32(gx), u32(gy))
 }
 
 // map_ref returns an owned MapRef summary of m's current revision and digest.
 pub fn (mut m OccupancyMap) map_ref() !MapRef {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map is uninitialized')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	digest := compute_map_digest(m.state)
+	return MapRef{
+		id_val:      m.state.cfg.map_id.clone()
+		rev_val:     m.state.rev
+		frame_val:   m.state.cfg.frame
+		unit_val:    m.state.cfg.unit
+		updated_val: m.state.updated_at
+		max_age_val: m.state.cfg.max_age
+		digest_val:  digest
+		mem_bytes:   m.state.mem_bytes
+		initialized: true
+	}
 }
 
 // snapshot captures an immutable OccupancyView of m, verifying freshness at now.
 pub fn (mut m OccupancyMap) snapshot(now provenance.SampleTime) !OccupancyView {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if m.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'occupancy map is uninitialized')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	m.state.mtx.lock()
+	defer {
+		m.state.mtx.unlock()
+	}
+	if !m.state.updated_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+	}
+	age := m.state.updated_at.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'occupancy map updated_at is in the future relative to now')
+	}
+	if i64(age) > i64(m.state.cfg.max_age) {
+		return errors.new_literal(err_stale_map, .timeout, 'occupancy map is stale')
+	}
+	mut cells_copy := []CellState{len: m.state.cells.len, cap: m.state.cells.len}
+	unsafe { cells_copy.flags.set(.noslices) }
+	for i := 0; i < m.state.cells.len; i++ {
+		cells_copy[i] = m.state.cells[i]
+	}
+	digest := compute_map_digest(m.state)
+	return OccupancyView{
+		map_id_val:  m.state.cfg.map_id.clone()
+		frame_val:   m.state.cfg.frame
+		unit_val:    m.state.cfg.unit
+		width_val:   m.state.cfg.width
+		height_val:  m.state.cfg.height
+		res_val:     m.state.cfg.resolution
+		origin_x:    m.state.cfg.origin_x
+		origin_y:    m.state.cfg.origin_y
+		rev_val:     m.state.rev
+		updated_val: m.state.updated_at
+		max_age_val: m.state.cfg.max_age
+		digest_val:  digest
+		initialized: true
+		cells:       cells_copy
+	}
 }
 
 fn destroy_occupancy_map_state(mut st OccupancyMapState) {

@@ -7,6 +7,7 @@ module dataset
 
 import ai.eval as aieval
 import base.errors
+import codec
 import codec.schema
 import geometry.spatial
 import inspect
@@ -87,16 +88,31 @@ mut:
 
 // new_present_sample wraps a cloned present robotics.SensorFrame.
 pub fn new_present_sample(frame &robotics.SensorFrame) !EpisodeSample {
-	_ = frame
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if frame == unsafe { nil } || !frame.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sensor frame for episode sample')
+	}
+	return EpisodeSample{
+		missing_val:   false
+		reason_val:    .ok
+		expected_at_v: frame.observed_at()
+		frame_val:     frame.frame()
+		initialized:   true
+		sensor_frame:  frame.clone()
+	}
 }
 
 // new_missing_sample constructs an explicitly absent sample preserving expected timestamp, frame, and quality.Reason.
 pub fn new_missing_sample(frame spatial.FrameId, expected_at provenance.SampleTime, reason quality.Reason) !EpisodeSample {
-	_ = frame
-	_ = expected_at
-	_ = reason
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !frame.is_valid() || !expected_at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid frame or expected_at for missing sample')
+	}
+	return EpisodeSample{
+		missing_val:   true
+		reason_val:    reason
+		expected_at_v: expected_at
+		frame_val:     frame
+		initialized:   true
+	}
 }
 
 // is_valid reports whether s is initialized and not destroyed.
@@ -129,7 +145,26 @@ pub fn (s &EpisodeSample) frame() spatial.FrameId {
 
 // clone returns an independent owned copy of s.
 pub fn (s &EpisodeSample) clone() EpisodeSample {
-	return EpisodeSample{}
+	if !s.initialized {
+		return EpisodeSample{}
+	}
+	if s.missing_val {
+		return EpisodeSample{
+			missing_val:   true
+			reason_val:    s.reason_val
+			expected_at_v: s.expected_at_v
+			frame_val:     s.frame_val
+			initialized:   true
+		}
+	}
+	return EpisodeSample{
+		missing_val:   false
+		reason_val:    .ok
+		expected_at_v: s.expected_at_v
+		frame_val:     s.frame_val
+		initialized:   true
+		sensor_frame:  s.sensor_frame.clone()
+	}
 }
 
 // destroy releases owned SensorFrame memory idempotently under -gc none.
@@ -177,12 +212,154 @@ mut:
 	samples      []EpisodeSample
 }
 
+fn write_str_lp(mut w codec.Writer, s string) ! {
+	w.write_uvarint(u64(s.len))!
+	for i := 0; i < s.len; i++ {
+		w.write_u8(s[i])!
+	}
+}
+
+fn clone_sample_ptr(sp &EpisodeSample) EpisodeSample {
+	return sp.clone()
+}
+
+fn clone_sample_val(sp &EpisodeSample) EpisodeSample {
+	return sp.clone()
+}
+
+fn append_split_assignment(mut dst []SplitAssignment, ep &Episode, sp aieval.DatasetSplit) {
+	dst << SplitAssignment{
+		ep_id_val:    ep.ep_id_val.clone()
+		group_id_val: ep.group_id_val.clone()
+		split_val:    sp
+		initialized:  true
+	}
+}
+
+fn compute_episode_digest(spec EpisodeSpec, samples []EpisodeSample) inspect.Digest {
+	f_str := spec.frame.name()
+	defer {
+		unsafe { f_str.free() }
+	}
+	cap_bytes := 64 + spec.episode_id.len + spec.group_id.len + f_str.len + samples.len * 64
+	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
+		errors.destroy_error(err)
+		return inspect.sha256_bytes([]u8{})
+	}
+	write_str_lp(mut w, spec.episode_id) or {}
+	write_str_lp(mut w, spec.group_id) or {}
+	write_str_lp(mut w, f_str) or {}
+	w.write_u64_le(u64(samples.len)) or {}
+	for i := 0; i < samples.len; i++ {
+		sp := &samples[i]
+		ts := sp.timestamp()
+		w.write_u8(u8(ts.domain())) or {}
+		w.write_u64_le(ts.domain_id()) or {}
+		if m := ts.monotonic_ns() {
+			w.write_u8(1) or {}
+			w.write_u64_le(m) or {}
+		} else {
+			w.write_u8(0) or {}
+			w.write_u64_le(0) or {}
+		}
+		if sp.missing_val {
+			w.write_u8(1) or {}
+			w.write_u8(u8(sp.reason_val)) or {}
+		} else {
+			w.write_u8(0) or {}
+			dig := sp.sensor_frame.payload_digest().bytes()
+			for j := 0; j < 32; j++ {
+				w.write_u8(dig[j]) or {}
+			}
+		}
+	}
+	written := w.written_len()
+	return inspect.sha256_bytes(unsafe { buf[..written] })
+}
+
 // new_episode constructs a validated Episode from samples, verifying monotonic same-domain timestamps and computing SHA-256 digest.
 pub fn new_episode(spec EpisodeSpec, samples []&EpisodeSample, max_samples int) !Episode {
-	_ = spec
-	_ = samples
-	_ = max_samples
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	spec.validate()!
+	if max_samples <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_samples must be positive')
+	}
+	if samples.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'episode must contain at least one sample')
+	}
+	if samples.len > max_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'episode sample count exceeds max_samples')
+	}
+	mut cloned := []EpisodeSample{cap: samples.len}
+	unsafe { cloned.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			for i := 0; i < cloned.len; i++ {
+				cloned[i].destroy()
+			}
+			unsafe { cloned.free() }
+		}
+	}
+	mut first_ts := provenance.SampleTime{}
+	mut prev_ts := provenance.SampleTime{}
+	mut present_cnt := 0
+	mut missing_cnt := 0
+	for i := 0; i < samples.len; i++ {
+		sp := samples[i]
+		if sp == unsafe { nil } || !sp.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample in episode')
+		}
+		if !sp.frame().equals(spec.frame) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'sample frame mismatches episode frame')
+		}
+		ts := sp.timestamp()
+		if !ts.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample timestamp')
+		}
+		if i == 0 {
+			first_ts = ts
+			prev_ts = ts
+		} else {
+			if !ts.same_domain(first_ts) {
+				return errors.new_literal(err_clock_domain_mismatch, .conflict, 'episode sample clock domain mismatch')
+			}
+			cmp := prev_ts.compare_in_domain(ts) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_clock_domain_mismatch, .conflict, 'episode timestamp comparison failed')
+			}
+			if cmp > 0 {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'episode sample timestamps must be non-decreasing')
+			}
+			prev_ts = ts
+		}
+		if sp.is_missing() {
+			missing_cnt++
+		} else {
+			present_cnt++
+		}
+		cloned << clone_sample_ptr(sp)
+	}
+	dig := compute_episode_digest(spec, cloned)
+	ok = true
+	return Episode{
+		ep_id_val:    spec.episode_id.clone()
+		group_id_val: spec.group_id.clone()
+		frame_val:    spec.frame
+		dom_val:      first_ts.domain()
+		dom_id_val:   first_ts.domain_id()
+		started_val:  first_ts
+		ended_val:    prev_ts
+		present_cnt:  present_cnt
+		missing_cnt:  missing_cnt
+		digest_val:   dig
+		initialized:  true
+		samples:      cloned
+	}
 }
 
 // is_valid reports whether e is initialized and not destroyed.
@@ -222,7 +399,28 @@ pub fn (e &Episode) digest() inspect.Digest {
 
 // clone returns an independent owned copy of e.
 pub fn (e &Episode) clone() Episode {
-	return Episode{}
+	if !e.initialized {
+		return Episode{}
+	}
+	mut cloned := []EpisodeSample{cap: e.samples.len}
+	unsafe { cloned.flags.set(.noslices) }
+	for i := 0; i < e.samples.len; i++ {
+		cloned << clone_sample_val(&e.samples[i])
+	}
+	return Episode{
+		ep_id_val:    e.ep_id_val.clone()
+		group_id_val: e.group_id_val.clone()
+		frame_val:    e.frame_val
+		dom_val:      e.dom_val
+		dom_id_val:   e.dom_id_val
+		started_val:  e.started_val
+		ended_val:    e.ended_val
+		present_cnt:  e.present_cnt
+		missing_cnt:  e.missing_cnt
+		digest_val:   e.digest_val
+		initialized:  true
+		samples:      cloned
+	}
 }
 
 // destroy releases owned samples and strings idempotently under -gc none.
@@ -301,10 +499,96 @@ mut:
 	initialized   bool
 }
 
+const manifest_magic = [u8(`R`), `D`, `M`, `1`]!
+
+fn dataset_codec_limits(max_bytes int) codec.Limits {
+	lim := if max_bytes < 64 { u64(64) } else { u64(max_bytes) }
+	return codec.Limits{
+		max_frame_bytes:   lim
+		max_nesting_depth: 4
+		max_elements:      64
+		max_string_bytes:  lim
+	}
+}
+
+fn compute_manifest_digest(spec DatasetManifestSpec) inspect.Digest {
+	cap_bytes := 128 + spec.dataset_id.len + spec.version.len + spec.license_spdx.len +
+		spec.canonical_path.len + spec.provenance_issuer.len
+	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
+		errors.destroy_error(err)
+		return inspect.sha256_bytes([]u8{})
+	}
+	write_str_lp(mut w, spec.dataset_id) or {}
+	write_str_lp(mut w, spec.version) or {}
+	write_str_lp(mut w, spec.license_spdx) or {}
+	write_str_lp(mut w, spec.canonical_path) or {}
+	w.write_u32_le(spec.schema_version.major) or {}
+	w.write_u32_le(spec.schema_version.minor) or {}
+	w.write_u32_le(spec.schema_version.patch) or {}
+	write_str_lp(mut w, spec.provenance_issuer) or {}
+	pdig := spec.provenance_digest.bytes()
+	for i := 0; i < 32; i++ {
+		w.write_u8(pdig[i]) or {}
+	}
+	w.write_u8(u8(spec.classification)) or {}
+	w.write_u8(u8(spec.export_clearance)) or {}
+	w.write_u8(if spec.consent_verified { u8(1) } else { u8(0) }) or {}
+	w.write_u8(if spec.redacted { u8(1) } else { u8(0) }) or {}
+	written := w.written_len()
+	return inspect.sha256_bytes(unsafe { buf[..written] })
+}
+
+fn digest_from_bytes32(b [32]u8) !inspect.Digest {
+	hex_chars := '0123456789abcdef'
+	mut buf := []u8{len: 64, cap: 64}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	for i := 0; i < 32; i++ {
+		buf[i * 2] = hex_chars[b[i] >> 4]
+		buf[i * 2 + 1] = hex_chars[b[i] & 0x0f]
+	}
+	hex_str := buf.bytestr()
+	defer {
+		unsafe { hex_str.free() }
+	}
+	return inspect.digest_from_hex(hex_str)
+}
+
+fn fixed32_equal(a [32]u8, b [32]u8) bool {
+	for i := 0; i < 32; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // new_dataset_manifest validates spec and computes its deterministic SHA-256 manifest digest.
 pub fn new_dataset_manifest(spec DatasetManifestSpec) !DatasetManifest {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	dig := compute_manifest_digest(spec)
+	return DatasetManifest{
+		id_val:        spec.dataset_id.clone()
+		ver_val:       spec.version.clone()
+		license_val:   spec.license_spdx.clone()
+		path_val:      spec.canonical_path.clone()
+		schema_val:    spec.schema_version
+		issuer_val:    spec.provenance_issuer.clone()
+		prov_digest:   spec.provenance_digest
+		class_val:     spec.classification
+		clearance_val: spec.export_clearance
+		consent_val:   spec.consent_verified
+		redacted_val:  spec.redacted
+		digest_val:    dig
+		initialized:   true
+	}
 }
 
 // is_valid reports whether m is initialized and not destroyed.
@@ -332,10 +616,147 @@ pub fn (m &DatasetManifest) digest() inspect.Digest {
 	return m.digest_val
 }
 
+struct DecodedManifestRaw {
+	dataset_id        string
+	version           string
+	license_spdx      string
+	canonical_path    string
+	schema_version    schema.SchemaVersion
+	provenance_issuer string
+	provenance_digest [32]u8
+	classification    privacy.DataClassification
+	export_clearance  privacy.ExportClearance
+	consent_verified  bool
+	redacted          bool
+	manifest_digest   [32]u8
+}
+
+fn decode_manifest_raw(src []u8) !DecodedManifestRaw {
+	if src.len < 80 {
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'truncated encoded manifest')
+	}
+	mut r := &codec.Reader{}
+	unsafe {
+		*r = codec.new_reader(src, .little, dataset_codec_limits(src.len)) or {
+			errors.destroy_error(err)
+			free(r)
+			return errors.new_literal(err_corrupt_manifest, .corrupt, 'invalid manifest reader')
+		}
+	}
+	defer {
+		unsafe { free(r) }
+	}
+	m0 := r.read_u8()!
+	m1 := r.read_u8()!
+	m2 := r.read_u8()!
+	m3 := r.read_u8()!
+	if m0 != manifest_magic[0] || m1 != manifest_magic[1] || m2 != manifest_magic[2]
+		|| m3 != manifest_magic[3] {
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'invalid manifest magic')
+	}
+	id_b := r.read_length_prefixed_view()!
+	ver_b := r.read_length_prefixed_view()!
+	lic_b := r.read_length_prefixed_view()!
+	path_b := r.read_length_prefixed_view()!
+	iss_b := r.read_length_prefixed_view()!
+	maj := r.read_u32_le()!
+	min := r.read_u32_le()!
+	pat := r.read_u32_le()!
+	pdig_v := r.read_bytes_view(32)!
+	cls_u8 := r.read_u8()!
+	clr_u8 := r.read_u8()!
+	con_u8 := r.read_u8()!
+	red_u8 := r.read_u8()!
+	mdig_v := r.read_bytes_view(32)!
+	if !r.is_eof() {
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'trailing bytes in encoded manifest')
+	}
+	if con_u8 > 1 || red_u8 > 1 {
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'non-canonical boolean byte in encoded manifest')
+	}
+	cls := match cls_u8 {
+		1 { privacy.DataClassification.public_data }
+		2 { privacy.DataClassification.internal }
+		3 { privacy.DataClassification.confidential }
+		4 { privacy.DataClassification.pii }
+		5 { privacy.DataClassification.sensitive_pii }
+		else {
+			return errors.new_literal(err_corrupt_manifest, .corrupt, 'invalid data classification')
+		}
+	}
+	clr := match clr_u8 {
+		1 { privacy.ExportClearance.public_export }
+		2 { privacy.ExportClearance.internal_only }
+		3 { privacy.ExportClearance.restricted_partner }
+		else {
+			return errors.new_literal(err_corrupt_manifest, .corrupt, 'invalid export clearance')
+		}
+	}
+	mut pdig := [32]u8{}
+	mut mdig := [32]u8{}
+	for i := 0; i < 32; i++ {
+		pdig[i] = pdig_v[i]
+		mdig[i] = mdig_v[i]
+	}
+	return DecodedManifestRaw{
+		dataset_id:        id_b.bytestr()
+		version:           ver_b.bytestr()
+		license_spdx:      lic_b.bytestr()
+		canonical_path:    path_b.bytestr()
+		schema_version:    schema.SchemaVersion{
+			major: maj
+			minor: min
+			patch: pat
+		}
+		provenance_issuer: iss_b.bytestr()
+		provenance_digest: pdig
+		classification:    cls
+		export_clearance:  clr
+		consent_verified:  con_u8 != 0
+		redacted:          red_u8 != 0
+		manifest_digest:   mdig
+	}
+}
+
 // encode_into serializes m canonically into dst atomically, returning bytes written.
 pub fn (m &DatasetManifest) encode_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !m.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset manifest')
+	}
+	needed := 4 + (4 + m.id_val.len) + (4 + m.ver_val.len) + (4 + m.license_val.len) +
+		(4 + m.path_val.len) + (4 + m.issuer_val.len) + 12 + 32 + 4 + 32
+	if dst.len < needed {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for dataset manifest')
+	}
+	mut w := codec.new_writer_into(mut dst, .little, dataset_codec_limits(needed)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to initialize manifest writer')
+	}
+	w.write_u8(manifest_magic[0])!
+	w.write_u8(manifest_magic[1])!
+	w.write_u8(manifest_magic[2])!
+	w.write_u8(manifest_magic[3])!
+	write_str_lp(mut w, m.id_val)!
+	write_str_lp(mut w, m.ver_val)!
+	write_str_lp(mut w, m.license_val)!
+	write_str_lp(mut w, m.path_val)!
+	write_str_lp(mut w, m.issuer_val)!
+	w.write_u32_le(m.schema_val.major)!
+	w.write_u32_le(m.schema_val.minor)!
+	w.write_u32_le(m.schema_val.patch)!
+	pdig := m.prov_digest.bytes()
+	for i := 0; i < 32; i++ {
+		w.write_u8(pdig[i])!
+	}
+	w.write_u8(u8(m.class_val))!
+	w.write_u8(u8(m.clearance_val))!
+	w.write_u8(if m.consent_val { u8(1) } else { u8(0) })!
+	w.write_u8(if m.redacted_val { u8(1) } else { u8(0) })!
+	mdig := m.digest_val.bytes()
+	for i := 0; i < 32; i++ {
+		w.write_u8(mdig[i])!
+	}
+	return w.written_len()
 }
 
 // decode_manifest decodes and re-validates a canonically encoded DatasetManifest bounded by max_bytes (> 0).
@@ -346,12 +767,82 @@ pub fn decode_manifest(src []u8, max_bytes int) !DatasetManifest {
 	if src.len > max_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'encoded manifest exceeds max_bytes')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	raw := decode_manifest_raw(src) or {
+		code := errors.code_of(err)
+		if code == err_corrupt_manifest {
+			return err
+		}
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'corrupt encoded manifest')
+	}
+	defer {
+		unsafe {
+			raw.dataset_id.free()
+			raw.version.free()
+			raw.license_spdx.free()
+			raw.canonical_path.free()
+			raw.provenance_issuer.free()
+		}
+	}
+	prov_dig := digest_from_bytes32(raw.provenance_digest) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'invalid provenance digest in manifest')
+	}
+	spec := DatasetManifestSpec{
+		dataset_id:        raw.dataset_id
+		version:           raw.version
+		license_spdx:      raw.license_spdx
+		canonical_path:    raw.canonical_path
+		schema_version:    raw.schema_version
+		provenance_issuer: raw.provenance_issuer
+		provenance_digest: prov_dig
+		classification:    raw.classification
+		export_clearance:  raw.export_clearance
+		consent_verified:  raw.consent_verified
+		redacted:          raw.redacted
+	}
+	spec.validate()!
+	calc_dig := compute_manifest_digest(spec)
+	if !fixed32_equal(calc_dig.bytes(), raw.manifest_digest) {
+		return errors.new_literal(err_corrupt_manifest, .corrupt, 'manifest digest mismatch')
+	}
+	return DatasetManifest{
+		id_val:        raw.dataset_id.clone()
+		ver_val:       raw.version.clone()
+		license_val:   raw.license_spdx.clone()
+		path_val:      raw.canonical_path.clone()
+		schema_val:    raw.schema_version
+		issuer_val:    raw.provenance_issuer.clone()
+		prov_digest:   prov_dig
+		class_val:     raw.classification
+		clearance_val: raw.export_clearance
+		consent_val:   raw.consent_verified
+		redacted_val:  raw.redacted
+		digest_val:    calc_dig
+		initialized:   true
+	}
 }
 
 // clone returns an independent owned copy of m.
 pub fn (m &DatasetManifest) clone() DatasetManifest {
-	return DatasetManifest{}
+	if !m.initialized {
+		return DatasetManifest{}
+	}
+	return DatasetManifest{
+		id_val:        m.id_val.clone()
+		ver_val:       m.ver_val.clone()
+		license_val:   m.license_val.clone()
+		path_val:      m.path_val.clone()
+		schema_val:    m.schema_val
+		issuer_val:    m.issuer_val.clone()
+		prov_digest:   m.prov_digest
+		class_val:     m.class_val
+		clearance_val: m.clearance_val
+		consent_val:   m.consent_val
+		redacted_val:  m.redacted_val
+		digest_val:    m.digest_val
+		initialized:   true
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
@@ -405,7 +896,15 @@ pub fn (a &SplitAssignment) split() aieval.DatasetSplit {
 
 // clone returns an independent owned copy of a.
 pub fn (a &SplitAssignment) clone() SplitAssignment {
-	return SplitAssignment{}
+	if !a.initialized {
+		return SplitAssignment{}
+	}
+	return SplitAssignment{
+		ep_id_val:    a.ep_id_val.clone()
+		group_id_val: a.group_id_val.clone()
+		split_val:    a.split_val
+		initialized:  true
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
@@ -468,8 +967,13 @@ pub fn (s &SplitSummary) assignment_count() int {
 
 // assignment_at returns an owned clone of the SplitAssignment at index.
 pub fn (s &SplitSummary) assignment_at(index int) !SplitAssignment {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized split summary')
+	}
+	if index < 0 || index >= s.assignments.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'assignment index out of bounds')
+	}
+	return s.assignments[index].clone()
 }
 
 // destroy releases owned assignments idempotently under -gc none.
@@ -536,11 +1040,77 @@ mut:
 	state &DatasetState = unsafe { nil }
 }
 
+struct GroupBucket {
+mut:
+	group_id string
+	earliest provenance.SampleTime
+	split    aieval.DatasetSplit
+}
+
+fn split_by_group_hash(seed u64, group_id string, rule SplitRule) aieval.DatasetSplit {
+	cap_bytes := 16 + group_id.len
+	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
+		errors.destroy_error(err)
+		return .test
+	}
+	w.write_u64_le(seed) or {}
+	write_str_lp(mut w, group_id) or {}
+	written := w.written_len()
+	dig := inspect.sha256_bytes(unsafe { buf[..written] })
+	sum := dig.bytes()
+	val := u64(sum[0]) | (u64(sum[1]) << 8) | (u64(sum[2]) << 16) | (u64(sum[3]) << 24) |
+		(u64(sum[4]) << 32) | (u64(sum[5]) << 40) | (u64(sum[6]) << 48) | (u64(sum[7]) << 56)
+	bucket := val % u64(10000)
+	if bucket < u64(rule.train_bps) {
+		return .train
+	}
+	if bucket < u64(rule.train_bps) + u64(rule.validation_bps) {
+		return .validation
+	}
+	return .test
+}
+
+fn compute_rule_digest(rule SplitRule) inspect.Digest {
+	mut buf := []u8{len: 32, cap: 32}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(32)) or {
+		errors.destroy_error(err)
+		return inspect.sha256_bytes([]u8{})
+	}
+	w.write_u8(u8(rule.strategy)) or {}
+	w.write_u64_le(rule.seed) or {}
+	w.write_u32_le(rule.train_bps) or {}
+	w.write_u32_le(rule.validation_bps) or {}
+	w.write_u32_le(rule.test_bps) or {}
+	written := w.written_len()
+	return inspect.sha256_bytes(unsafe { buf[..written] })
+}
+
 // new_dataset allocates an empty Dataset bound to cfg and a validated DatasetManifest.
 pub fn new_dataset(cfg DatasetConfig, manifest &DatasetManifest) !Dataset {
 	cfg.validate()!
-	_ = manifest
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if manifest == unsafe { nil } || !manifest.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset manifest')
+	}
+	mut eps := []Episode{cap: cfg.max_episodes}
+	unsafe { eps.flags.set(.noslices) }
+	mut st := &DatasetState{
+		cfg:      cfg
+		manifest: manifest.clone()
+		episodes: eps
+	}
+	st.mtx.init()
+	return Dataset{
+		state: st
+	}
 }
 
 // is_valid reports whether d is initialized and not destroyed.
@@ -550,8 +1120,31 @@ pub fn (d &Dataset) is_valid() bool {
 
 // add_episode adds ep after checking uniqueness, clock domain, and capacity limits.
 pub fn (mut d Dataset) add_episode(ep &Episode) ! {
-	_ = ep
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	if ep == unsafe { nil } || !ep.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid episode')
+	}
+	d.state.mtx.lock()
+	defer {
+		d.state.mtx.unlock()
+	}
+	if ep.sample_count() > d.state.cfg.max_samples_per_episode {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'episode exceeds max_samples_per_episode')
+	}
+	if d.state.episodes.len >= d.state.cfg.max_episodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'dataset exceeds max_episodes')
+	}
+	if ep.dom_val != d.state.cfg.clock_domain || ep.dom_id_val != d.state.cfg.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'episode clock domain mismatches dataset')
+	}
+	for i := 0; i < d.state.episodes.len; i++ {
+		if d.state.episodes[i].ep_id_val == ep.ep_id_val {
+			return errors.new_literal(err_duplicate_episode, .conflict, 'duplicate episode_id in dataset')
+		}
+	}
+	d.state.episodes << ep.clone()
 }
 
 // episode_count returns the number of episodes stored in d.
@@ -567,25 +1160,169 @@ pub fn (mut d Dataset) episode_count() int {
 
 // episode_at returns an independent owned clone of the Episode at index.
 pub fn (mut d Dataset) episode_at(index int) !Episode {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	d.state.mtx.lock()
+	defer {
+		d.state.mtx.unlock()
+	}
+	if index < 0 || index >= d.state.episodes.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'episode index out of bounds')
+	}
+	return d.state.episodes[index].clone()
 }
 
 // manifest_clone returns an owned clone of d's DatasetManifest.
 pub fn (mut d Dataset) manifest_clone() !DatasetManifest {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	d.state.mtx.lock()
+	defer {
+		d.state.mtx.unlock()
+	}
+	return d.state.manifest.clone()
 }
 
 // assign_splits deterministically assigns all episodes by group_id so zero groups ever span splits.
 pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 	rule.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	d.state.mtx.lock()
+	defer {
+		d.state.mtx.unlock()
+	}
+	n := d.state.episodes.len
+	mut groups := []GroupBucket{cap: n}
+	unsafe { groups.flags.set(.noslices) }
+	defer {
+		unsafe { groups.free() }
+	}
+	for i := 0; i < n; i++ {
+		ep := &d.state.episodes[i]
+		mut found_idx := -1
+		for g := 0; g < groups.len; g++ {
+			if groups[g].group_id == ep.group_id_val {
+				found_idx = g
+				break
+			}
+		}
+		if found_idx < 0 {
+			groups << GroupBucket{
+				group_id: ep.group_id_val
+				earliest: ep.started_val
+				split:    .unset
+			}
+		} else {
+			cmp := ep.started_val.compare_in_domain(groups[found_idx].earliest) or {
+				errors.destroy_error(err)
+				0
+			}
+			if cmp < 0 {
+				groups[found_idx].earliest = ep.started_val
+			}
+		}
+	}
+	if rule.strategy == .deterministic_group_hash {
+		for g := 0; g < groups.len; g++ {
+			groups[g].split = split_by_group_hash(rule.seed, groups[g].group_id, rule)
+		}
+	} else {
+		// .chronological_group_cut: sort by (earliest, group_id)
+		for i := 0; i < groups.len; i++ {
+			for j := i + 1; j < groups.len; j++ {
+				cmp := groups[j].earliest.compare_in_domain(groups[i].earliest) or {
+					errors.destroy_error(err)
+					0
+				}
+				if cmp < 0 || (cmp == 0 && groups[j].group_id < groups[i].group_id) {
+					tmp := groups[i]
+					groups[i] = groups[j]
+					groups[j] = tmp
+				}
+			}
+		}
+		m := groups.len
+		for k := 0; k < m; k++ {
+			pos_bps := u64(k) * u64(10000) / u64(m)
+			if pos_bps < u64(rule.train_bps) {
+				groups[k].split = .train
+			} else if pos_bps < u64(rule.train_bps) + u64(rule.validation_bps) {
+				groups[k].split = .validation
+			} else {
+				groups[k].split = .test
+			}
+		}
+	}
+	mut assignments := []SplitAssignment{cap: n}
+	unsafe { assignments.flags.set(.noslices) }
+	mut train_cnt := 0
+	mut val_cnt := 0
+	mut test_cnt := 0
+	for i := 0; i < n; i++ {
+		ep := &d.state.episodes[i]
+		mut sp := aieval.DatasetSplit.test
+		for g := 0; g < groups.len; g++ {
+			if groups[g].group_id == ep.group_id_val {
+				sp = groups[g].split
+				break
+			}
+		}
+		match sp {
+			.train { train_cnt++ }
+			.validation { val_cnt++ }
+			else { test_cnt++ }
+		}
+		append_split_assignment(mut assignments, ep, sp)
+	}
+	return SplitSummary{
+		train_cnt:     train_cnt
+		val_cnt:       val_cnt
+		test_cnt:      test_cnt
+		leakage_val:   false
+		rule_digest_v: compute_rule_digest(rule)
+		initialized:   true
+		assignments:   assignments
+	}
+}
+
+struct GroupSplitPair {
+	group_id string
+	split    aieval.DatasetSplit
 }
 
 // verify_no_leakage independently audits summary and fails with err_data_leakage if any group_id appears in >1 split.
 pub fn verify_no_leakage(summary &SplitSummary) ! {
-	_ = summary
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if summary == unsafe { nil } || !summary.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized split summary')
+	}
+	mut seen := []GroupSplitPair{cap: summary.assignments.len}
+	unsafe { seen.flags.set(.noslices) }
+	defer {
+		unsafe { seen.free() }
+	}
+	for i := 0; i < summary.assignments.len; i++ {
+		a := &summary.assignments[i]
+		mut found := false
+		for j := 0; j < seen.len; j++ {
+			if seen[j].group_id == a.group_id_val {
+				if seen[j].split != a.split_val {
+					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			seen << GroupSplitPair{
+				group_id: a.group_id_val
+				split:    a.split_val
+			}
+		}
+	}
 }
 
 // verify_assignments_no_leakage independently audits arbitrary SplitAssignmentSpecs, failing with err_data_leakage if any group spans >1 split.
@@ -593,7 +1330,29 @@ pub fn verify_assignments_no_leakage(assignments []SplitAssignmentSpec) ! {
 	for a in assignments {
 		a.validate()!
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mut seen := []GroupSplitPair{cap: assignments.len}
+	unsafe { seen.flags.set(.noslices) }
+	defer {
+		unsafe { seen.free() }
+	}
+	for a in assignments {
+		mut found := false
+		for j := 0; j < seen.len; j++ {
+			if seen[j].group_id == a.group_id {
+				if seen[j].split != a.split {
+					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			seen << GroupSplitPair{
+				group_id: a.group_id
+				split:    a.split
+			}
+		}
+	}
 }
 
 fn destroy_dataset_state(mut st DatasetState) {

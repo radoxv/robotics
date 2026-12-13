@@ -185,6 +185,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'geometry',
         'geometry.spatial',
         'inspect',
+        'math',
         'observations.provenance',
         'observations.quality',
         'state',
@@ -212,6 +213,7 @@ ALLOWED_RUNTIME_IMPORTS = {
     },
     'robotics.replay': {
         'robotics',
+        'base.clock',
         'base.context',
         'base.errors',
         'codec',
@@ -274,6 +276,7 @@ ALLOWED_RUNTIME_IMPORTS = {
     },
     'robotics.ros': {
         'robotics',
+        'base.clock',
         'base.context',
         'base.errors',
         'codec',

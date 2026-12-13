@@ -125,6 +125,11 @@ pub fn (s JointSampleSpec) validate() ! {
 		if !math.is_finite(s.effort) || !s.effort_unit.is_valid() {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'joint effort requires finite value and valid effort_unit')
 		}
+		if s.kind == .prismatic
+			&& !s.effort_unit.dimension().equals(units.unit_newton().dimension())
+			&& !s.effort_unit.dimension().equals(units.unit_scalar().dimension()) {
+			return errors.new_literal(err_unit_mismatch, .conflict, 'prismatic joint effort_unit must have force or scalar dimension')
+		}
 	}
 }
 
@@ -150,7 +155,21 @@ mut:
 // new_joint_sample validates spec and clones its owned identifier.
 pub fn new_joint_sample(spec JointSampleSpec) !JointSample {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return JointSample{
+		name_val:     spec.name.clone()
+		kind_val:     spec.kind
+		has_pos:      spec.has_position
+		pos_val:      if spec.has_position { spec.position } else { 0.0 }
+		pos_unit_val: if spec.has_position { spec.position_unit } else { units.Unit{} }
+		has_vel:      spec.has_velocity
+		vel_val:      if spec.has_velocity { spec.velocity } else { 0.0 }
+		vel_unit_val: if spec.has_velocity { spec.velocity_unit } else { units.Unit{} }
+		has_eff:      spec.has_effort
+		eff_val:      if spec.has_effort { spec.effort } else { 0.0 }
+		eff_unit_val: if spec.has_effort { spec.effort_unit } else { units.Unit{} }
+		qual_val:     spec.quality
+		initialized:  true
+	}
 }
 
 // is_valid reports whether js was validly constructed and not destroyed.
@@ -265,109 +284,201 @@ pub fn (c JointStateConfig) validate() ! {
 	}
 }
 
-// JointState is an owned, bounded snapshot of robot joint observations.
-// Single owner; call destroy() idempotently under -gc none.
-pub struct JointState {
+struct JointStateState {
 mut:
 	robot_id_val string
 	frame_val    spatial.FrameId
 	obs_at       provenance.SampleTime
 	qual_val     quality.Quality
 	rev_val      u64
-	initialized  bool
 	samples      []JointSample
+}
+
+// JointState is an owned, bounded snapshot of robot joint observations.
+// Single owner; call destroy() idempotently under -gc none.
+pub struct JointState {
+mut:
+	state &JointStateState = unsafe { nil }
 }
 
 // new_joint_state constructs a validated JointState rejecting duplicate joint names and overflow.
 pub fn new_joint_state(cfg JointStateConfig, specs []JointSampleSpec) !JointState {
 	cfg.validate()!
-	_ = specs
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if specs.len > cfg.max_joints {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'joint count exceeds max_joints')
+	}
+	mut samples := []JointSample{cap: specs.len}
+	unsafe { samples.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			for i := 0; i < samples.len; i++ {
+				samples[i].destroy()
+			}
+			unsafe { samples.free() }
+		}
+	}
+	for i := 0; i < specs.len; i++ {
+		spec := specs[i]
+		spec.validate()!
+		for j := 0; j < samples.len; j++ {
+			if samples[j].name_val == spec.name {
+				return errors.new_literal(err_duplicate_joint, .conflict, 'duplicate joint name in joint state')
+			}
+		}
+		samples << new_joint_sample(spec)!
+	}
+	ok = true
+	return JointState{
+		state: &JointStateState{
+			robot_id_val: cfg.robot_id.clone()
+			frame_val:    cfg.frame
+			obs_at:       cfg.observed_at
+			qual_val:     cfg.quality
+			rev_val:      cfg.revision
+			samples:      samples
+		}
+	}
 }
 
 // is_valid reports whether js is initialized and not destroyed.
 pub fn (js &JointState) is_valid() bool {
-	return js.initialized
+	return js.state != unsafe { nil }
 }
 
 // robot_id returns a borrowed view of js's robot identifier.
 pub fn (js &JointState) robot_id() string {
-	return js.robot_id_val
+	if js.state == unsafe { nil } {
+		return ''
+	}
+	return js.state.robot_id_val
 }
 
 // frame returns js's coordinate FrameId.
 pub fn (js &JointState) frame() spatial.FrameId {
-	return js.frame_val
+	if js.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return js.state.frame_val
 }
 
 // observed_at returns js's SampleTime.
 pub fn (js &JointState) observed_at() provenance.SampleTime {
-	return js.obs_at
+	if js.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return js.state.obs_at
 }
 
 // quality returns js's aggregate Quality.
 pub fn (js &JointState) quality() quality.Quality {
-	return js.qual_val
+	if js.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return js.state.qual_val
 }
 
 // revision returns js's monotonic revision counter.
 pub fn (js &JointState) revision() u64 {
-	return js.rev_val
+	if js.state == unsafe { nil } {
+		return 0
+	}
+	return js.state.rev_val
 }
 
 // len returns the number of joint samples in js.
 pub fn (js &JointState) len() int {
-	if !js.initialized {
+	if js.state == unsafe { nil } {
 		return 0
 	}
-	return js.samples.len
+	return js.state.samples.len
 }
 
 // at returns an owned clone of the joint sample at index.
 pub fn (js &JointState) at(index int) !JointSample {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if js.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'joint state not initialized')
+	}
+	if index < 0 || index >= js.state.samples.len {
+		return errors.new_literal(err_not_found, .not_found, 'joint index out of bounds')
+	}
+	return js.state.samples[index].clone()
 }
 
 // find returns an owned clone of the joint sample matching name, or none if absent.
 pub fn (js &JointState) find(name string) ?JointSample {
-	_ = name
+	if js.state == unsafe { nil } || name == '' {
+		return none
+	}
+	for i := 0; i < js.state.samples.len; i++ {
+		if js.state.samples[i].name_val == name {
+			return js.state.samples[i].clone()
+		}
+	}
 	return none
 }
 
 // is_fresh_at reports whether js is within max_age at now in the same clock domain.
 pub fn (js &JointState) is_fresh_at(now provenance.SampleTime, max_age time.Duration) !bool {
-	_ = now
-	_ = max_age
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if js.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'joint state not initialized')
+	}
+	if i64(max_age) < 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_age must be non-negative')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	return js.state.obs_at.is_fresh_at(now, max_age) or {
+		return translate_provenance_err(err)
+	}
 }
 
 // require_fresh_at verifies freshness and quality usability against policy and returns observed age.
 pub fn (js &JointState) require_fresh_at(now provenance.SampleTime, policy FreshnessPolicy) !time.Duration {
 	policy.validate()!
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if js.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'joint state not initialized')
+	}
+	return check_freshness(js.state.obs_at, now, policy, js.state.qual_val)
 }
 
 // clone returns an independent owned copy of js.
 pub fn (js &JointState) clone() JointState {
-	return JointState{}
+	if js.state == unsafe { nil } {
+		return JointState{}
+	}
+	mut cloned := []JointSample{cap: js.state.samples.len}
+	unsafe { cloned.flags.set(.noslices) }
+	for i := 0; i < js.state.samples.len; i++ {
+		cloned << clone_joint_sample(&js.state.samples[i])
+	}
+	return JointState{
+		state: &JointStateState{
+			robot_id_val: js.state.robot_id_val.clone()
+			frame_val:    js.state.frame_val
+			obs_at:       js.state.obs_at
+			qual_val:     js.state.qual_val
+			rev_val:      js.state.rev_val
+			samples:      cloned
+		}
+	}
 }
 
 // destroy releases owned samples and strings idempotently under -gc none.
 pub fn (mut js JointState) destroy() {
-	if !js.initialized {
+	if js.state == unsafe { nil } {
 		return
 	}
-	js.initialized = false
-	for i := 0; i < js.samples.len; i++ {
-		js.samples[i].destroy()
+	for i := 0; i < js.state.samples.len; i++ {
+		js.state.samples[i].destroy()
 	}
-	unsafe { js.samples.free() }
-	if js.robot_id_val != '' {
-		unsafe { js.robot_id_val.free() }
+	unsafe { js.state.samples.free() }
+	if js.state.robot_id_val != '' {
+		unsafe { js.state.robot_id_val.free() }
 	}
-	js = JointState{}
+	unsafe { free(js.state) }
+	js.state = unsafe { nil }
 }
 
 // SensorFrameSpec supplies borrowed metadata for constructing a SensorFrame.
@@ -404,9 +515,7 @@ pub fn (s SensorFrameSpec) validate() ! {
 	}
 }
 
-// SensorFrame is an owned stamped sensor observation with SHA-256 payload digest.
-// Single owner; call destroy() idempotently under -gc none.
-pub struct SensorFrame {
+struct SensorFrameState {
 mut:
 	sensor_id_val string
 	frame_val     spatial.FrameId
@@ -417,126 +526,242 @@ mut:
 	qual_val      quality.Quality
 	unit_val      units.Unit
 	digest_val    inspect.Digest
-	initialized   bool
 	payload       []u8
+}
+
+// SensorFrame is an owned stamped sensor observation with SHA-256 payload digest.
+// Single owner; call destroy() idempotently under -gc none.
+pub struct SensorFrame {
+mut:
+	state &SensorFrameState = unsafe { nil }
 }
 
 // new_sensor_frame validates spec and payload length, clones payload, and computes its SHA-256 digest.
 pub fn new_sensor_frame(spec SensorFrameSpec, payload []u8) !SensorFrame {
 	spec.validate()!
-	_ = payload
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if payload.len > spec.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'payload length exceeds max_payload_bytes')
+	}
+	mut src := provenance.new_source(spec.source_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sensor frame source_id')
+	}
+	mut cloned_payload := []u8{}
+	mut ok := false
+	defer {
+		if !ok {
+			src.destroy()
+			unsafe { cloned_payload.free() }
+		}
+	}
+	if payload.len > 0 {
+		cloned_payload = []u8{len: payload.len, cap: payload.len}
+		unsafe { cloned_payload.flags.set(.noslices) }
+		for i := 0; i < payload.len; i++ {
+			cloned_payload[i] = payload[i]
+		}
+	}
+	digest := inspect.sha256_bytes(cloned_payload)
+	ok = true
+	return SensorFrame{
+		state: &SensorFrameState{
+			sensor_id_val: spec.sensor_id.clone()
+			frame_val:     spec.frame
+			source_val:    src
+			obs_at:        spec.observed_at
+			recv_at:       spec.received_at
+			seq_val:       spec.sequence
+			qual_val:      spec.quality
+			unit_val:      spec.unit
+			digest_val:    digest
+			payload:       cloned_payload
+		}
+	}
 }
 
 // is_valid reports whether sf was validly constructed and not destroyed.
 pub fn (sf &SensorFrame) is_valid() bool {
-	return sf.initialized
+	return sf.state != unsafe { nil }
 }
 
 // sensor_id returns a borrowed view of sf's sensor identifier.
 pub fn (sf &SensorFrame) sensor_id() string {
-	return sf.sensor_id_val
+	if sf.state == unsafe { nil } {
+		return ''
+	}
+	return sf.state.sensor_id_val
 }
 
 // frame returns sf's coordinate FrameId.
 pub fn (sf &SensorFrame) frame() spatial.FrameId {
-	return sf.frame_val
+	if sf.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return sf.state.frame_val
 }
 
 // source_view returns a non-owning view of sf's provenance Source.
 pub fn (sf &SensorFrame) source_view() provenance.SourceView {
-	return sf.source_val.view()
+	if sf.state == unsafe { nil } {
+		return provenance.SourceView{}
+	}
+	return sf.state.source_val.view()
 }
 
 // observed_at returns sf's acquisition SampleTime.
 pub fn (sf &SensorFrame) observed_at() provenance.SampleTime {
-	return sf.obs_at
+	if sf.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return sf.state.obs_at
 }
 
 // received_at returns sf's reception SampleTime.
 pub fn (sf &SensorFrame) received_at() provenance.SampleTime {
-	return sf.recv_at
+	if sf.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return sf.state.recv_at
 }
 
 // sequence returns sf's sequence number.
 pub fn (sf &SensorFrame) sequence() u64 {
-	return sf.seq_val
+	if sf.state == unsafe { nil } {
+		return 0
+	}
+	return sf.state.seq_val
 }
 
 // quality returns sf's Quality.
 pub fn (sf &SensorFrame) quality() quality.Quality {
-	return sf.qual_val
+	if sf.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return sf.state.qual_val
 }
 
 // unit returns sf's measurement Unit.
 pub fn (sf &SensorFrame) unit() units.Unit {
-	return sf.unit_val
+	if sf.state == unsafe { nil } {
+		return units.Unit{}
+	}
+	return sf.state.unit_val
 }
 
 // payload_len returns the payload byte length.
 pub fn (sf &SensorFrame) payload_len() int {
-	if !sf.initialized {
+	if sf.state == unsafe { nil } {
 		return 0
 	}
-	return sf.payload.len
+	return sf.state.payload.len
 }
 
 // payload_view returns a borrowed read-only slice view of sf's payload (valid while sf lives).
 pub fn (sf &SensorFrame) payload_view() []u8 {
-	if !sf.initialized {
+	if sf.state == unsafe { nil } {
 		return []u8{}
 	}
-	return sf.payload
+	return sf.state.payload
 }
 
 // payload_digest returns sf's SHA-256 payload Digest.
 pub fn (sf &SensorFrame) payload_digest() inspect.Digest {
-	return sf.digest_val
+	if sf.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return sf.state.digest_val
 }
 
 // copy_payload_into copies sf's payload into dst atomically, returning bytes written.
 pub fn (sf &SensorFrame) copy_payload_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sf.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'sensor frame not initialized')
+	}
+	if dst.len < sf.state.payload.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for sensor frame payload')
+	}
+	for i := 0; i < sf.state.payload.len; i++ {
+		dst[i] = sf.state.payload[i]
+	}
+	return sf.state.payload.len
 }
 
 // age_at computes now - sf.observed_at() within the same clock domain.
 pub fn (sf &SensorFrame) age_at(now provenance.SampleTime) !time.Duration {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sf.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'sensor frame not initialized')
+	}
+	return sf.state.obs_at.age_at(now) or {
+		return translate_provenance_err(err)
+	}
 }
 
 // is_fresh_at reports whether sf is at most max_age old at now.
 pub fn (sf &SensorFrame) is_fresh_at(now provenance.SampleTime, max_age time.Duration) !bool {
-	_ = now
-	_ = max_age
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sf.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'sensor frame not initialized')
+	}
+	if i64(max_age) < 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_age must be non-negative')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	return sf.state.obs_at.is_fresh_at(now, max_age) or {
+		return translate_provenance_err(err)
+	}
 }
 
 // require_fresh_at checks freshness and usability against policy and returns observed age.
 pub fn (sf &SensorFrame) require_fresh_at(now provenance.SampleTime, policy FreshnessPolicy) !time.Duration {
 	policy.validate()!
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sf.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'sensor frame not initialized')
+	}
+	return check_freshness(sf.state.obs_at, now, policy, sf.state.qual_val)
 }
 
 // clone returns an independent owned copy of sf.
 pub fn (sf &SensorFrame) clone() SensorFrame {
-	return SensorFrame{}
+	if sf.state == unsafe { nil } {
+		return SensorFrame{}
+	}
+	mut cloned_payload := []u8{}
+	if sf.state.payload.len > 0 {
+		cloned_payload = []u8{len: sf.state.payload.len, cap: sf.state.payload.len}
+		unsafe { cloned_payload.flags.set(.noslices) }
+		for i := 0; i < sf.state.payload.len; i++ {
+			cloned_payload[i] = sf.state.payload[i]
+		}
+	}
+	return SensorFrame{
+		state: &SensorFrameState{
+			sensor_id_val: sf.state.sensor_id_val.clone()
+			frame_val:     sf.state.frame_val
+			source_val:    sf.state.source_val.clone()
+			obs_at:        sf.state.obs_at
+			recv_at:       sf.state.recv_at
+			seq_val:       sf.state.seq_val
+			qual_val:      sf.state.qual_val
+			unit_val:      sf.state.unit_val
+			digest_val:    sf.state.digest_val
+			payload:       cloned_payload
+		}
+	}
 }
 
 // destroy releases owned strings, Source, and payload idempotently under -gc none.
 pub fn (mut sf SensorFrame) destroy() {
-	if !sf.initialized {
+	if sf.state == unsafe { nil } {
 		return
 	}
-	sf.initialized = false
-	sf.source_val.destroy()
-	unsafe { sf.payload.free() }
-	if sf.sensor_id_val != '' {
-		unsafe { sf.sensor_id_val.free() }
+	sf.state.source_val.destroy()
+	unsafe { sf.state.payload.free() }
+	if sf.state.sensor_id_val != '' {
+		unsafe { sf.state.sensor_id_val.free() }
 	}
-	sf = SensorFrame{}
+	unsafe { free(sf.state) }
+	sf.state = unsafe { nil }
 }
 
 // ClockSync delegates distributed clock synchronization directly to wire.timesync.Synchronizer.
@@ -561,7 +786,21 @@ pub fn new_clock_sync(cfg timesync.SyncConfig, provider timesync.TimesyncProvide
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid timesync provider')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	syncer := timesync.new_synchronizer(cfg, provider) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == timesync.err_domain_mismatch {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'timesync protocol and clock domain mismatch')
+		}
+		if code == timesync.err_invalid_config {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid timesync config')
+		}
+		return errors.new_literal(err_sync_failed, .unavailable, 'timesync initialization failed')
+	}
+	return ClockSync{
+		initialized: true
+		syncer:      syncer
+	}
 }
 
 // is_valid reports whether cs is initialized and not destroyed.
@@ -571,25 +810,41 @@ pub fn (cs &ClockSync) is_valid() bool {
 
 // poll queries the underlying TimesyncProviderRef via wire.timesync.
 pub fn (mut cs ClockSync) poll(mut ctx bctx.Context) !timesync.SyncStatus {
-	_ = ctx
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !cs.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'clock sync not initialized')
+	}
+	return cs.syncer.poll(mut ctx) or {
+		return translate_timesync_err(err)
+	}
 }
 
 // ingest_sample feeds an externally acquired TimeSample into wire.timesync.
 pub fn (mut cs ClockSync) ingest_sample(sample &timesync.TimeSample) !timesync.SyncStatus {
-	_ = sample
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !cs.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'clock sync not initialized')
+	}
+	return cs.syncer.ingest_sample(sample) or {
+		return translate_timesync_err(err)
+	}
 }
 
 // status returns the current wire.timesync.SyncStatus.
 pub fn (mut cs ClockSync) status() !timesync.SyncStatus {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !cs.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'clock sync not initialized')
+	}
+	return cs.syncer.status() or {
+		return translate_timesync_err(err)
+	}
 }
 
 // is_locked_and_within reports whether cs is synchronized (.locked) with uncertainty <= max_uncertainty_ns.
 pub fn (mut cs ClockSync) is_locked_and_within(max_uncertainty_ns u64) !bool {
-	_ = max_uncertainty_ns
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !cs.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'clock sync not initialized')
+	}
+	st := cs.status()!
+	return st.quality == .locked && st.offset.uncertainty_ns <= max_uncertainty_ns
 }
 
 // destroy releases the wrapped wire.timesync.Synchronizer idempotently under -gc none.
@@ -632,24 +887,118 @@ pub fn validate_clock_domain(dom provenance.ClockDomain, dom_id u64) ! {
 
 // transform_point applies rigid Transform tr to Point3 p in point_frame with strict frame and unit checks.
 pub fn transform_point(tr spatial.Transform, p geometry.Point3, point_frame spatial.FrameId) !geometry.Point3 {
-	_ = tr
-	_ = p
-	_ = point_frame
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !tr.is_valid() || !p.is_valid() || !point_frame.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized transform, point, or frame')
+	}
+	if !point_frame.equals(tr.child_frame()) {
+		return errors.new_literal(err_frame_mismatch, .conflict, 'point frame does not match transform child frame')
+	}
+	if tr.unit().scale() != p.unit().scale() {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'point unit does not match transform unit')
+	}
+	return tr.apply_point(p, point_frame) or {
+		return translate_spatial_err(err)
+	}
 }
 
 // transform_pose applies rigid Transform tr to Pose pose with strict frame and unit checks.
 pub fn transform_pose(tr spatial.Transform, pose spatial.Pose) !spatial.Pose {
-	_ = tr
-	_ = pose
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !tr.is_valid() || !pose.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized transform or pose')
+	}
+	if !pose.frame().equals(tr.child_frame()) {
+		return errors.new_literal(err_frame_mismatch, .conflict, 'pose frame does not match transform child frame')
+	}
+	if tr.unit().scale() != pose.unit().scale() {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'pose unit does not match transform unit')
+	}
+	return tr.apply_pose(pose) or {
+		return translate_spatial_err(err)
+	}
 }
 
 // check_freshness validates same-domain freshness (age <= policy.max_age) and quality usability.
 pub fn check_freshness(observed provenance.SampleTime, now provenance.SampleTime, policy FreshnessPolicy, qual quality.Quality) !time.Duration {
 	policy.validate()!
-	_ = observed
-	_ = now
-	_ = qual
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !observed.is_valid() || !now.is_valid() || !qual.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid freshness check input')
+	}
+	if !observed.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch in freshness check')
+	}
+	age := observed.age_at(now) or {
+		return translate_provenance_err(err)
+	}
+	if i64(age) > i64(policy.max_age) {
+		return errors.new_literal(err_stale_data, .timeout, 'observation age exceeds max_age')
+	}
+	usable := qual.is_usable(policy.usability) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == quality.err_invalid_policy {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid usability policy')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid quality')
+	}
+	if !usable {
+		return errors.new_literal(err_unusable_quality, .invalid_input, 'quality rejected by usability policy')
+	}
+	return age
+}
+
+fn clone_joint_sample(s &JointSample) JointSample {
+	return s.clone()
+}
+
+fn translate_provenance_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		provenance.err_clock_domain_mismatch {
+			errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+		}
+		provenance.err_future_sample {
+			errors.new_literal(err_future_timestamp, .invalid_input, 'observed_at exceeds now')
+		}
+		provenance.err_invalid_limit {
+			errors.new_literal(err_invalid_config, .invalid_input, 'invalid freshness limit')
+		}
+		provenance.err_stale_sample {
+			errors.new_literal(err_stale_data, .timeout, 'observation age exceeds max_age')
+		}
+		else {
+			errors.new_literal(err_invalid_input, .invalid_input, 'invalid timestamp')
+		}
+	}
+}
+
+fn translate_spatial_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		spatial.err_frame_mismatch {
+			errors.new_literal(err_frame_mismatch, .conflict, 'coordinate frame mismatch')
+		}
+		spatial.err_unit_mismatch {
+			errors.new_literal(err_unit_mismatch, .conflict, 'physical unit mismatch')
+		}
+		spatial.err_uninitialized {
+			errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized spatial value')
+		}
+		else {
+			errors.new_literal(err_invalid_input, .invalid_input, 'invalid spatial input')
+		}
+	}
+}
+
+fn translate_timesync_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == timesync.err_domain_mismatch {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'timesync clock domain mismatch')
+	}
+	if code == timesync.err_uninitialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'timesync synchronizer not initialized')
+	}
+	return errors.new_literal(err_sync_failed, .unavailable, 'timesync operation failed')
 }

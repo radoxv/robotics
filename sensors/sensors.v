@@ -131,101 +131,266 @@ pub fn (c CalibrationSpec) validate() ! {
 	}
 }
 
+fn append_u64_le(mut buf []u8, v u64) {
+	for i := 0; i < 8; i++ {
+		buf << u8((v >> u64(i * 8)) & u64(0xff))
+	}
+}
+
+fn append_f64_le(mut buf []u8, v f64) {
+	append_u64_le(mut buf, math.f64_bits(v))
+}
+
+fn append_str_bytes(mut buf []u8, s string) {
+	append_u64_le(mut buf, u64(s.len))
+	for i := 0; i < s.len; i++ {
+		buf << s[i]
+	}
+}
+
+fn append_frame_bytes(mut buf []u8, f spatial.FrameId) {
+	mut tmp := []u8{len: 64, cap: 64}
+	defer {
+		unsafe { tmp.free() }
+	}
+	n := f.name_into(mut tmp) or {
+		errors.destroy_error(err)
+		0
+	}
+	append_u64_le(mut buf, u64(n))
+	for i := 0; i < n; i++ {
+		buf << tmp[i]
+	}
+}
+
+fn compute_calibration_digest(spec CalibrationSpec) inspect.Digest {
+	cap_needed := 256 + spec.calibration_id.len + spec.intrinsics.len * 8
+	mut buf := []u8{cap: cap_needed}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	append_str_bytes(mut buf, spec.calibration_id)
+	append_u64_le(mut buf, spec.version)
+	append_frame_bytes(mut buf, spec.sensor_frame)
+	append_frame_bytes(mut buf, spec.mount_frame)
+	tr := spec.extrinsic.translation()
+	rot := spec.extrinsic.rotation()
+	append_f64_le(mut buf, tr.x())
+	append_f64_le(mut buf, tr.y())
+	append_f64_le(mut buf, tr.z())
+	append_f64_le(mut buf, rot.w())
+	append_f64_le(mut buf, rot.x())
+	append_f64_le(mut buf, rot.y())
+	append_f64_le(mut buf, rot.z())
+	append_u64_le(mut buf, u64(spec.intrinsics.len))
+	for v in spec.intrinsics {
+		append_f64_le(mut buf, v)
+	}
+	append_u64_le(mut buf, u64(int(spec.calibrated_at.domain())))
+	append_u64_le(mut buf, spec.calibrated_at.domain_id())
+	if ns := spec.calibrated_at.monotonic_ns() {
+		buf << u8(1)
+		append_u64_le(mut buf, ns)
+	} else if wt := spec.calibrated_at.wall() {
+		buf << u8(2)
+		append_u64_le(mut buf, u64(wt.unix_seconds()))
+		append_u64_le(mut buf, u64(wt.nanoseconds()))
+	} else {
+		buf << u8(0)
+	}
+	append_u64_le(mut buf, u64(i64(spec.valid_for)))
+	return inspect.sha256_bytes(buf)
+}
+
+struct CalibrationState {
+mut:
+	id_val     string
+	ver_val    u64
+	sensor_f   spatial.FrameId
+	mount_f    spatial.FrameId
+	ext_val    spatial.Transform
+	cal_at     provenance.SampleTime
+	valid_dur  time.Duration
+	digest_val inspect.Digest
+	intrinsics []f64
+}
+
 // Calibration is an owned versioned sensor calibration record with SHA-256 digest.
 // Call destroy() idempotently under -gc none.
 pub struct Calibration {
 mut:
-	id_val      string
-	ver_val     u64
-	sensor_f    spatial.FrameId
-	mount_f     spatial.FrameId
-	ext_val     spatial.Transform
-	cal_at      provenance.SampleTime
-	valid_dur   time.Duration
-	digest_val  inspect.Digest
-	initialized bool
-	intrinsics  []f64
+	state &CalibrationState = unsafe { nil }
 }
 
 // new_calibration validates spec, clones intrinsics, and computes its deterministic SHA-256 digest.
 pub fn new_calibration(spec CalibrationSpec) !Calibration {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mut intr := []f64{cap: spec.intrinsics.len}
+	unsafe { intr.flags.set(.noslices) }
+	for v in spec.intrinsics {
+		intr << v
+	}
+	dig := compute_calibration_digest(spec)
+	return Calibration{
+		state: &CalibrationState{
+			id_val:     spec.calibration_id.clone()
+			ver_val:    spec.version
+			sensor_f:   spec.sensor_frame
+			mount_f:    spec.mount_frame
+			ext_val:    spec.extrinsic
+			cal_at:     spec.calibrated_at
+			valid_dur:  spec.valid_for
+			digest_val: dig
+			intrinsics: intr
+		}
+	}
 }
 
 // is_valid reports whether c is initialized and not destroyed.
 pub fn (c &Calibration) is_valid() bool {
-	return c.initialized
+	return c.state != unsafe { nil }
 }
 
 // calibration_id returns a borrowed view of c's identifier.
 pub fn (c &Calibration) calibration_id() string {
-	return c.id_val
+	if c.state == unsafe { nil } {
+		return ''
+	}
+	return c.state.id_val
 }
 
 // sensor_frame returns c's sensor FrameId.
 pub fn (c &Calibration) sensor_frame() spatial.FrameId {
-	return c.sensor_f
+	if c.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return c.state.sensor_f
 }
 
 // mount_frame returns c's mount FrameId.
 pub fn (c &Calibration) mount_frame() spatial.FrameId {
-	return c.mount_f
+	if c.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return c.state.mount_f
 }
 
 // calibrated_at returns c's calibration SampleTime.
 pub fn (c &Calibration) calibrated_at() provenance.SampleTime {
-	return c.cal_at
+	if c.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return c.state.cal_at
 }
 
 // intrinsic_count returns the number of intrinsic parameters stored in c.
 pub fn (c &Calibration) intrinsic_count() int {
-	return c.intrinsics.len
+	if c.state == unsafe { nil } {
+		return 0
+	}
+	return c.state.intrinsics.len
 }
 
 // copy_intrinsics_into copies c's intrinsic parameters into dst atomically, returning count written.
 pub fn (c &Calibration) copy_intrinsics_into(mut dst []f64) !int {
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if c.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized calibration')
+	}
+	if dst.len < c.state.intrinsics.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slice too small for intrinsics')
+	}
+	for i := 0; i < c.state.intrinsics.len; i++ {
+		dst[i] = c.state.intrinsics[i]
+	}
+	return c.state.intrinsics.len
 }
 
 // version returns c's monotonic calibration version.
 pub fn (c &Calibration) version() u64 {
-	return c.ver_val
+	if c.state == unsafe { nil } {
+		return 0
+	}
+	return c.state.ver_val
 }
 
 // extrinsic returns c's mount_frame -> sensor_frame spatial.Transform.
 pub fn (c &Calibration) extrinsic() spatial.Transform {
-	return c.ext_val
+	if c.state == unsafe { nil } {
+		return spatial.Transform{}
+	}
+	return c.state.ext_val
 }
 
 // digest returns c's SHA-256 Digest.
 pub fn (c &Calibration) digest() inspect.Digest {
-	return c.digest_val
+	if c.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return c.state.digest_val
 }
 
 // is_valid_at reports whether c has not expired at now in the same clock domain.
 pub fn (c &Calibration) is_valid_at(now provenance.SampleTime) !bool {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if c.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized calibration')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if !c.state.cal_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'calibration clock domain mismatch')
+	}
+	cmp := c.state.cal_at.compare_in_domain(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'calibration timestamp comparison failed')
+	}
+	if cmp > 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'calibration timestamp is in the future')
+	}
+	age := c.state.cal_at.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute calibration age')
+	}
+	return i64(age) <= i64(c.state.valid_dur)
 }
 
 // clone returns an independent owned copy of c.
 pub fn (c &Calibration) clone() Calibration {
-	return Calibration{}
+	if c.state == unsafe { nil } {
+		return Calibration{}
+	}
+	mut intr := []f64{cap: c.state.intrinsics.len}
+	unsafe { intr.flags.set(.noslices) }
+	for v in c.state.intrinsics {
+		intr << v
+	}
+	return Calibration{
+		state: &CalibrationState{
+			id_val:     c.state.id_val.clone()
+			ver_val:    c.state.ver_val
+			sensor_f:   c.state.sensor_f
+			mount_f:    c.state.mount_f
+			ext_val:    c.state.ext_val
+			cal_at:     c.state.cal_at
+			valid_dur:  c.state.valid_dur
+			digest_val: c.state.digest_val
+			intrinsics: intr
+		}
+	}
 }
 
 // destroy releases owned intrinsics and identifier idempotently under -gc none.
 pub fn (mut c Calibration) destroy() {
-	if !c.initialized {
+	if c.state == unsafe { nil } {
 		return
 	}
-	c.initialized = false
-	unsafe { c.intrinsics.free() }
-	if c.id_val != '' {
-		unsafe { c.id_val.free() }
+	unsafe { c.state.intrinsics.free() }
+	if c.state.id_val != '' {
+		unsafe { c.state.id_val.free() }
 	}
-	c = Calibration{}
+	unsafe { free(c.state) }
+	c.state = unsafe { nil }
 }
 
 // RawReadingMeta is the 0-heap metadata returned by SensorDriverRef after writing raw bytes into dst.
@@ -303,75 +468,128 @@ pub fn (c SensorConfig) validate() ! {
 	}
 }
 
-// CalibratedFrame is an owned robotics.SensorFrame paired with its active calibration metadata and extrinsic.
-// Single owner; call destroy() idempotently under -gc none.
-pub struct CalibratedFrame {
+const empty_sensor_frame = robotics.SensorFrame{}
+
+struct CalibratedFrameState {
 mut:
 	frame_val    robotics.SensorFrame
 	cal_version  u64
 	cal_digest   inspect.Digest
 	ext_val      spatial.Transform
 	cal_degraded bool
-	initialized  bool
+}
+
+// CalibratedFrame is an owned robotics.SensorFrame paired with its active calibration metadata and extrinsic.
+// Single owner; call destroy() idempotently under -gc none.
+pub struct CalibratedFrame {
+mut:
+	state &CalibratedFrameState = unsafe { nil }
 }
 
 // new_calibrated_frame binds a validated SensorFrame (e.g. from replay or ROS) with a matching Calibration.
 // Rejects frame mismatch between frame.frame() and cal.sensor_frame().
 pub fn new_calibrated_frame(frame &robotics.SensorFrame, cal &Calibration, cal_degraded bool) !CalibratedFrame {
-	_ = frame
-	_ = cal
-	_ = cal_degraded
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if frame == unsafe { nil } || !frame.is_valid() || cal == unsafe { nil } || !cal.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sensor frame or calibration')
+	}
+	if !frame.frame().equals(cal.sensor_frame()) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'sensor frame does not match calibration sensor_frame')
+	}
+	cal_ok := cal.is_valid_at(frame.observed_at())!
+	if !cal_ok && !cal_degraded {
+		return errors.new_literal(err_calibration_expired, .timeout, 'calibration expired for frame')
+	}
+	if cal_degraded && frame.quality().is_nominal() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'degraded calibration cannot carry nominal frame quality')
+	}
+	return CalibratedFrame{
+		state: &CalibratedFrameState{
+			frame_val:    frame.clone()
+			cal_version:  cal.version()
+			cal_digest:   cal.digest()
+			ext_val:      cal.extrinsic()
+			cal_degraded: cal_degraded
+		}
+	}
 }
 
 // is_valid reports whether cf is initialized and not destroyed.
 pub fn (cf &CalibratedFrame) is_valid() bool {
-	return cf.initialized
+	return cf.state != unsafe { nil }
 }
 
 // sensor_frame_clone returns an independent owned clone of cf's robotics.SensorFrame.
 pub fn (cf &CalibratedFrame) sensor_frame_clone() robotics.SensorFrame {
-	return cf.frame_val.clone()
+	if cf.state == unsafe { nil } {
+		return robotics.SensorFrame{}
+	}
+	return cf.state.frame_val.clone()
 }
 
 // sensor_frame_ref returns a borrowed pointer to cf's robotics.SensorFrame (valid while cf lives).
 pub fn (cf &CalibratedFrame) sensor_frame_ref() &robotics.SensorFrame {
-	return &cf.frame_val
+	if cf.state == unsafe { nil } {
+		return &empty_sensor_frame
+	}
+	return &cf.state.frame_val
 }
 
 // calibration_version returns the calibration version active when cf was acquired.
 pub fn (cf &CalibratedFrame) calibration_version() u64 {
-	return cf.cal_version
+	if cf.state == unsafe { nil } {
+		return 0
+	}
+	return cf.state.cal_version
 }
 
 // calibration_digest returns the calibration SHA-256 Digest active when cf was acquired.
 pub fn (cf &CalibratedFrame) calibration_digest() inspect.Digest {
-	return cf.cal_digest
+	if cf.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return cf.state.cal_digest
 }
 
 // extrinsic returns the sensor extrinsic spatial.Transform.
 pub fn (cf &CalibratedFrame) extrinsic() spatial.Transform {
-	return cf.ext_val
+	if cf.state == unsafe { nil } {
+		return spatial.Transform{}
+	}
+	return cf.state.ext_val
 }
 
 // is_calibration_degraded reports whether cf was acquired with an expired calibration under .allow_degraded_uncertain.
 pub fn (cf &CalibratedFrame) is_calibration_degraded() bool {
-	return cf.cal_degraded
+	if cf.state == unsafe { nil } {
+		return false
+	}
+	return cf.state.cal_degraded
 }
 
 // clone returns an independent owned copy of cf.
 pub fn (cf &CalibratedFrame) clone() CalibratedFrame {
-	return CalibratedFrame{}
+	if cf.state == unsafe { nil } {
+		return CalibratedFrame{}
+	}
+	return CalibratedFrame{
+		state: &CalibratedFrameState{
+			frame_val:    cf.state.frame_val.clone()
+			cal_version:  cf.state.cal_version
+			cal_digest:   cf.state.cal_digest
+			ext_val:      cf.state.ext_val
+			cal_degraded: cf.state.cal_degraded
+		}
+	}
 }
 
 // destroy releases the owned robotics.SensorFrame idempotently under -gc none.
 pub fn (mut cf CalibratedFrame) destroy() {
-	if !cf.initialized {
+	if cf.state == unsafe { nil } {
 		return
 	}
-	cf.initialized = false
-	cf.frame_val.destroy()
-	cf = CalibratedFrame{}
+	cf.state.frame_val.destroy()
+	unsafe { free(cf.state) }
+	cf.state = unsafe { nil }
 }
 
 struct SensorState {
@@ -382,7 +600,6 @@ mut:
 	cal      Calibration
 	last_seq u64
 	has_seq  bool
-	scratch  []u8
 }
 
 // Sensor is a mutex-guarded, capability-gated sensor acquisition handle.
@@ -396,9 +613,34 @@ mut:
 pub fn new_sensor(cfg SensorConfig, driver SensorDriverRef, initial_cal &Calibration) !Sensor {
 	cfg.validate()!
 	driver.validate()!
-	_ = initial_cal
+	if initial_cal == unsafe { nil } || !initial_cal.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized initial calibration')
+	}
+	if !initial_cal.sensor_frame().equals(cfg.frame) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'initial calibration sensor_frame mismatches config frame')
+	}
 	_ = frames.allows_silent_extrapolation()
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	cloned_cfg := SensorConfig{
+		sensor_id:           cfg.sensor_id.clone()
+		tenant_id:           cfg.tenant_id.clone()
+		modality:            cfg.modality
+		frame:               cfg.frame
+		unit:                cfg.unit
+		max_payload_bytes:   cfg.max_payload_bytes
+		max_frame_age:       cfg.max_frame_age
+		calibration_policy:  cfg.calibration_policy
+		capability_registry: cfg.capability_registry
+		scope:               cfg.scope.clone()
+	}
+	mut st := &SensorState{
+		cfg:    cloned_cfg
+		driver: driver
+		cal:    initial_cal.clone()
+	}
+	st.mtx.init()
+	return Sensor{
+		state: st
+	}
 }
 
 // is_valid reports whether s is initialized and not destroyed.
@@ -406,27 +648,203 @@ pub fn (s &Sensor) is_valid() bool {
 	return s.state != unsafe { nil }
 }
 
+fn translate_ctx_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'sensor read deadline exceeded')
+	}
+	return errors.new_literal(err_canceled, .canceled, 'sensor read canceled')
+}
+
+fn read_driver_and_build_frame(mut st SensorState, mut ctx bctx.Context, now provenance.SampleTime, cal_degraded bool, cal_ver u64, cal_dig inspect.Digest, cal_ext spatial.Transform) !(CalibratedFrame, u64) {
+	max_bytes := st.cfg.max_payload_bytes
+	max_age := st.cfg.max_frame_age
+	mut scratch := []u8{len: max_bytes, cap: max_bytes}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		unsafe { scratch.free() }
+	}
+
+	meta := st.driver.read_into_fn(st.driver.self, mut ctx, mut scratch) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'sensor read deadline exceeded')
+		}
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'sensor read canceled')
+		}
+		return errors.new_literal(err_driver_failed, .unavailable, 'sensor driver failed')
+	}
+
+	if meta.bytes_written < 0 || meta.bytes_written > max_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'driver payload exceeds max_payload_bytes')
+	}
+	if !meta.observed_at.is_valid() || !meta.quality.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid raw reading metadata')
+	}
+	if !meta.observed_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'reading timestamp clock domain mismatch')
+	}
+	cmp := meta.observed_at.compare_in_domain(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'reading timestamp comparison failed')
+	}
+	if cmp > 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reading observed_at is in the future')
+	}
+	age := meta.observed_at.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute reading age')
+	}
+	if i64(age) > i64(max_age) {
+		return errors.new_literal(err_stale_frame, .timeout, 'sensor frame exceeds max_frame_age')
+	}
+
+	mut final_qual := meta.quality
+	if cal_degraded {
+		unc_q := quality.uncertain(.uncalibrated)!
+		final_qual = quality.combine(meta.quality, unc_q)!
+	}
+
+	payload_view := unsafe { scratch[..meta.bytes_written] }
+	sf := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         st.cfg.sensor_id
+		frame:             st.cfg.frame
+		source_id:         st.cfg.scope
+		observed_at:       meta.observed_at
+		received_at:       now
+		sequence:          meta.sequence
+		quality:           final_qual
+		unit:              st.cfg.unit
+		max_payload_bytes: max_bytes
+	}, payload_view)!
+	cf := CalibratedFrame{
+		state: &CalibratedFrameState{
+			frame_val:    sf
+			cal_version:  cal_ver
+			cal_digest:   cal_dig
+			ext_val:      cal_ext
+			cal_degraded: cal_degraded
+		}
+	}
+	return cf, meta.sequence
+}
+
 // read verifies context, capability right_read, calibration validity, and monotonic sequence, returning CalibratedFrame.
 pub fn (mut s Sensor) read(mut ctx bctx.Context, tok capabilities.CapabilityToken, now provenance.SampleTime) !CalibratedFrame {
-	_ = ctx
-	_ = tok
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sensor')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	ctx.check() or {
+		return translate_ctx_error(err)
+	}
+
+	mut st := s.state
+	st.mtx.lock()
+	mut reg := st.cfg.capability_registry
+	reg.check(tok, right_read, st.cfg.scope) or {
+		errors.destroy_error(err)
+		st.mtx.unlock()
+		return errors.new_literal(err_unauthorized, .conflict, 'sensor read unauthorized')
+	}
+	cal_ok := st.cal.is_valid_at(now) or {
+		st.mtx.unlock()
+		return err
+	}
+	mut cal_degraded := false
+	if !cal_ok {
+		if st.cfg.calibration_policy == .require_valid_calibration {
+			st.mtx.unlock()
+			return errors.new_literal(err_calibration_expired, .timeout, 'sensor calibration expired')
+		}
+		cal_degraded = true
+	}
+	cal_ver := st.cal.version()
+	cal_dig := st.cal.digest()
+	cal_ext := st.cal.extrinsic()
+	st.mtx.unlock()
+
+	mut cf, seq := read_driver_and_build_frame(mut st, mut ctx, now, cal_degraded, cal_ver,
+		cal_dig, cal_ext)!
+
+	st.mtx.lock()
+	if st.has_seq && seq <= st.last_seq {
+		st.mtx.unlock()
+		cf.destroy()
+		return errors.new_literal(err_non_monotonic_sequence, .conflict, 'non-monotonic sensor sequence')
+	}
+	st.last_seq = seq
+	st.has_seq = true
+	st.mtx.unlock()
+	return cf
+}
+
+fn update_calibration_locked(mut st SensorState, tok capabilities.CapabilityToken, cal &Calibration, now provenance.SampleTime) ! {
+	mut reg := st.cfg.capability_registry
+	reg.check(tok, right_write, st.cfg.scope) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_unauthorized, .conflict, 'calibration update unauthorized')
+	}
+
+	if cal == unsafe { nil } || !cal.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid calibration')
+	}
+	if !cal.sensor_frame().equals(st.cfg.frame) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'calibration sensor_frame mismatches sensor frame')
+	}
+	if cal.version() <= st.cal.version() {
+		return errors.new_literal(err_calibration_regression, .conflict, 'calibration version regression')
+	}
+	cal_ok := cal.is_valid_at(now)!
+	if !cal_ok {
+		return errors.new_literal(err_calibration_expired, .timeout, 'new calibration is already expired')
+	}
+	cloned := cal.clone()
+	st.cal.destroy()
+	st.cal = cloned
 }
 
 // update_calibration verifies capability right_write, strictly monotonic calibration version, and non-expired status at now.
 pub fn (mut s Sensor) update_calibration(tok capabilities.CapabilityToken, cal &Calibration, now provenance.SampleTime) ! {
-	_ = tok
-	_ = cal
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sensor')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	mut st := s.state
+	st.mtx.lock()
+	update_calibration_locked(mut st, tok, cal, now) or {
+		st.mtx.unlock()
+		return err
+	}
+	st.mtx.unlock()
 }
 
 // register_extrinsic exports s's active calibration extrinsic into tree as a static transform.
 pub fn (mut s Sensor) register_extrinsic(mut tree frames.TransformTree, at provenance.SampleTime) ! {
-	_ = tree
-	_ = at
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sensor')
+	}
+	if !at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample time')
+	}
+	s.state.mtx.lock()
+	ext := s.state.cal.extrinsic()
+	s.state.mtx.unlock()
+	tree.register_static(ext.parent_frame(), ext.child_frame(), ext, at, quality.valid()) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == frames.err_uninitialized {
+			return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized transform tree')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to register sensor extrinsic')
+	}
 }
 
 // calibration_version returns s's current active calibration version.
@@ -442,7 +860,6 @@ pub fn (mut s Sensor) calibration_version() u64 {
 
 fn destroy_sensor_state(mut st SensorState) {
 	st.cal.destroy()
-	unsafe { st.scratch.free() }
 	if st.cfg.sensor_id != '' {
 		unsafe { st.cfg.sensor_id.free() }
 	}

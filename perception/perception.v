@@ -100,9 +100,7 @@ pub fn (d DetectionSpec) validate() ! {
 	}
 }
 
-// Detection is an owned probabilistic object detection bound to its sensor source and frame.
-// Call destroy() idempotently under -gc none.
-pub struct Detection {
+struct DetectionState {
 mut:
 	det_id_val  string
 	label_val   string
@@ -112,81 +110,136 @@ mut:
 	source_val  string
 	unknown_val bool
 	qual_val    quality.Quality
-	initialized bool
+}
+
+// Detection is an owned probabilistic object detection bound to its sensor source and frame.
+// Call destroy() idempotently under -gc none.
+pub struct Detection {
+mut:
+	state &DetectionState = unsafe { nil }
 }
 
 // new_detection validates spec and clones its owned strings.
 pub fn new_detection(spec DetectionSpec) !Detection {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return Detection{
+		state: &DetectionState{
+			det_id_val:  spec.detection_id.clone()
+			label_val:   spec.label.clone()
+			conf_val:    spec.confidence
+			bounds_val:  spec.bounds
+			frame_val:   spec.frame
+			source_val:  spec.source_sensor_id.clone()
+			unknown_val: spec.is_unknown
+			qual_val:    spec.quality
+		}
+	}
 }
 
 // is_valid reports whether d is initialized and not destroyed.
 pub fn (d &Detection) is_valid() bool {
-	return d.initialized
+	return d.state != unsafe { nil }
 }
 
 // detection_id returns a borrowed view of d's unique detection identifier.
 pub fn (d &Detection) detection_id() string {
-	return d.det_id_val
+	if d.state == unsafe { nil } {
+		return ''
+	}
+	return d.state.det_id_val
 }
 
 // label returns a borrowed view of d's class label.
 pub fn (d &Detection) label() string {
-	return d.label_val
+	if d.state == unsafe { nil } {
+		return ''
+	}
+	return d.state.label_val
 }
 
 // confidence returns d's probabilistic confidence in [0, 1].
 pub fn (d &Detection) confidence() f64 {
-	return d.conf_val
+	if d.state == unsafe { nil } {
+		return 0.0
+	}
+	return d.state.conf_val
 }
 
 // bounds returns d's 3D bounding box.
 pub fn (d &Detection) bounds() geometry.Bounds3 {
-	return d.bounds_val
+	if d.state == unsafe { nil } {
+		return geometry.Bounds3{}
+	}
+	return d.state.bounds_val
 }
 
 // frame returns d's coordinate FrameId.
 pub fn (d &Detection) frame() spatial.FrameId {
-	return d.frame_val
+	if d.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return d.state.frame_val
 }
 
 // source_sensor_id returns a borrowed view of d's source sensor identifier.
 pub fn (d &Detection) source_sensor_id() string {
-	return d.source_val
+	if d.state == unsafe { nil } {
+		return ''
+	}
+	return d.state.source_val
 }
 
 // is_unknown reports whether d was classified as unknown / below confidence threshold.
 pub fn (d &Detection) is_unknown() bool {
-	return d.unknown_val
+	if d.state == unsafe { nil } {
+		return false
+	}
+	return d.state.unknown_val
 }
 
 // quality returns d's observation Quality.
 pub fn (d &Detection) quality() quality.Quality {
-	return d.qual_val
+	if d.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return d.state.qual_val
 }
 
 // clone returns an independent owned copy of d.
 pub fn (d &Detection) clone() Detection {
-	return Detection{}
+	if d.state == unsafe { nil } {
+		return Detection{}
+	}
+	return Detection{
+		state: &DetectionState{
+			det_id_val:  d.state.det_id_val.clone()
+			label_val:   d.state.label_val.clone()
+			conf_val:    d.state.conf_val
+			bounds_val:  d.state.bounds_val
+			frame_val:   d.state.frame_val
+			source_val:  d.state.source_val.clone()
+			unknown_val: d.state.unknown_val
+			qual_val:    d.state.qual_val
+		}
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
 pub fn (mut d Detection) destroy() {
-	if !d.initialized {
+	if d.state == unsafe { nil } {
 		return
 	}
-	d.initialized = false
-	if d.det_id_val != '' {
-		unsafe { d.det_id_val.free() }
+	if d.state.det_id_val != '' {
+		unsafe { d.state.det_id_val.free() }
 	}
-	if d.label_val != '' {
-		unsafe { d.label_val.free() }
+	if d.state.label_val != '' {
+		unsafe { d.state.label_val.free() }
 	}
-	if d.source_val != '' {
-		unsafe { d.source_val.free() }
+	if d.state.source_val != '' {
+		unsafe { d.state.source_val.free() }
 	}
-	d = Detection{}
+	unsafe { free(d.state) }
+	d.state = unsafe { nil }
 }
 
 // SegmentationSpec supplies borrowed fields to construct a bounded Segmentation mask.
@@ -225,9 +278,7 @@ pub fn (s SegmentationSpec) validate() ! {
 	}
 }
 
-// Segmentation is an owned, decompression-bomb-checked dense segmentation mask.
-// Call destroy() idempotently under -gc none.
-pub struct Segmentation {
+struct SegmentationState {
 mut:
 	frame_val      spatial.FrameId
 	width_val      u32
@@ -236,66 +287,138 @@ mut:
 	classes_val    u16
 	unknown_id_val u16
 	digest_val     inspect.Digest
-	initialized    bool
 	data           []u8
+}
+
+// Segmentation is an owned, decompression-bomb-checked dense segmentation mask.
+// Call destroy() idempotently under -gc none.
+pub struct Segmentation {
+mut:
+	state &SegmentationState = unsafe { nil }
 }
 
 // new_segmentation validates dimensions, decompression-bomb ratio, and max_mask_bytes before cloning data.
 pub fn new_segmentation(spec SegmentationSpec, policy PerceptionPolicy) !Segmentation {
 	policy.validate()!
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	spec.validate()!
+	if spec.data.len > policy.max_mask_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'segmentation mask exceeds max_mask_bytes')
+	}
+	multimodal.check_decompression_bomb(spec.compressed_bytes, u64(spec.data.len), policy.media_limits) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_decompression_bomb, .limit_exceeded, 'segmentation mask failed decompression-bomb check')
+	}
+	mut copied := []u8{len: spec.data.len, cap: spec.data.len}
+	unsafe { copied.flags.set(.noslices) }
+	for i := 0; i < spec.data.len; i++ {
+		copied[i] = spec.data[i]
+	}
+	dig := inspect.sha256_bytes(copied)
+	return Segmentation{
+		state: &SegmentationState{
+			frame_val:      spec.frame
+			width_val:      spec.width
+			height_val:     spec.height
+			channels_val:   spec.channels
+			classes_val:    spec.class_count
+			unknown_id_val: spec.unknown_class_id
+			digest_val:     dig
+			data:           copied
+		}
+	}
 }
 
 // is_valid reports whether s is initialized and not destroyed.
 pub fn (s &Segmentation) is_valid() bool {
-	return s.initialized
+	return s.state != unsafe { nil }
 }
 
 // frame returns s's coordinate FrameId.
 pub fn (s &Segmentation) frame() spatial.FrameId {
-	return s.frame_val
+	if s.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return s.state.frame_val
 }
 
 // width returns s's mask width in pixels.
 pub fn (s &Segmentation) width() u32 {
-	return s.width_val
+	if s.state == unsafe { nil } {
+		return 0
+	}
+	return s.state.width_val
 }
 
 // height returns s's mask height in pixels.
 pub fn (s &Segmentation) height() u32 {
-	return s.height_val
+	if s.state == unsafe { nil } {
+		return 0
+	}
+	return s.state.height_val
 }
 
 // data_len returns the byte length of s's segmentation mask.
 pub fn (s &Segmentation) data_len() int {
-	return s.data.len
+	if s.state == unsafe { nil } {
+		return 0
+	}
+	return s.state.data.len
 }
 
 // copy_data_into copies s's mask bytes into dst atomically, returning bytes written.
 pub fn (s &Segmentation) copy_data_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized segmentation')
+	}
+	if dst.len < s.state.data.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for segmentation mask')
+	}
+	for i := 0; i < s.state.data.len; i++ {
+		dst[i] = s.state.data[i]
+	}
+	return s.state.data.len
 }
 
 // digest returns s's SHA-256 Digest.
 pub fn (s &Segmentation) digest() inspect.Digest {
-	return s.digest_val
+	if s.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return s.state.digest_val
 }
 
 // clone returns an independent owned copy of s.
 pub fn (s &Segmentation) clone() Segmentation {
-	return Segmentation{}
+	if s.state == unsafe { nil } {
+		return Segmentation{}
+	}
+	mut copied := []u8{len: s.state.data.len, cap: s.state.data.len}
+	unsafe { copied.flags.set(.noslices) }
+	for i := 0; i < s.state.data.len; i++ {
+		copied[i] = s.state.data[i]
+	}
+	return Segmentation{
+		state: &SegmentationState{
+			frame_val:      s.state.frame_val
+			width_val:      s.state.width_val
+			height_val:     s.state.height_val
+			channels_val:   s.state.channels_val
+			classes_val:    s.state.classes_val
+			unknown_id_val: s.state.unknown_id_val
+			digest_val:     s.state.digest_val
+			data:           copied
+		}
+	}
 }
 
 // destroy releases owned mask bytes idempotently under -gc none.
 pub fn (mut s Segmentation) destroy() {
-	if !s.initialized {
+	if s.state == unsafe { nil } {
 		return
 	}
-	s.initialized = false
-	unsafe { s.data.free() }
-	s = Segmentation{}
+	unsafe { s.state.data.free() }
+	unsafe { free(s.state) }
+	s.state = unsafe { nil }
 }
 
 // PerceptionOutputSpec supplies borrowed fields for provider-constructed PerceptionOutput.
@@ -329,9 +452,7 @@ pub fn (o PerceptionOutputSpec) validate() ! {
 	}
 }
 
-// PerceptionOutput is an opaque owned payload returned by PerceptionProviderRef callbacks.
-// Call destroy() idempotently under -gc none.
-pub struct PerceptionOutput {
+struct PerceptionOutputState {
 mut:
 	model_name_val string
 	model_ver_val  string
@@ -341,38 +462,81 @@ mut:
 	drift_val      DriftStatus
 	unc_score      f64
 	has_seg        bool
-	initialized    bool
 	detections     []Detection
 	seg            Segmentation
+}
+
+// PerceptionOutput is an opaque owned payload returned by PerceptionProviderRef callbacks.
+// Call destroy() idempotently under -gc none.
+pub struct PerceptionOutput {
+mut:
+	state &PerceptionOutputState = unsafe { nil }
 }
 
 // new_perception_output constructs an owned PerceptionOutput for external PerceptionProviderRef callbacks.
 pub fn new_perception_output(spec PerceptionOutputSpec, policy PerceptionPolicy) !PerceptionOutput {
 	policy.validate()!
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	spec.validate()!
+	if spec.detections.len > policy.max_detections {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'detections exceed max_detections')
+	}
+	mut dets := []Detection{cap: spec.detections.len}
+	unsafe { dets.flags.set(.noslices) }
+	mut seg := Segmentation{}
+	mut ok := false
+	defer {
+		if !ok {
+			for i := 0; i < dets.len; i++ {
+				dets[i].destroy()
+			}
+			unsafe { dets.free() }
+			seg.destroy()
+		}
+	}
+	for d in spec.detections {
+		dets << new_detection(d)!
+	}
+	if spec.has_segmentation {
+		seg = new_segmentation(spec.segmentation, policy)!
+	}
+	out := PerceptionOutput{
+		state: &PerceptionOutputState{
+			model_name_val: spec.model_name.clone()
+			model_ver_val:  spec.model_version.clone()
+			digest_val:     spec.model_digest
+			modality_val:   spec.modality
+			qual_val:       spec.quality
+			drift_val:      spec.drift
+			unc_score:      spec.uncertainty_score
+			has_seg:        spec.has_segmentation
+			detections:     dets
+			seg:            seg
+		}
+	}
+	ok = true
+	return out
 }
 
 // destroy releases owned detections, segmentation, and strings idempotently under -gc none.
 pub fn (mut o PerceptionOutput) destroy() {
-	if !o.initialized {
+	if o.state == unsafe { nil } {
 		return
 	}
-	o.initialized = false
-	for i := 0; i < o.detections.len; i++ {
-		o.detections[i].destroy()
+	for i := 0; i < o.state.detections.len; i++ {
+		o.state.detections[i].destroy()
 	}
-	unsafe { o.detections.free() }
-	if o.has_seg {
-		o.seg.destroy()
+	unsafe { o.state.detections.free() }
+	if o.state.has_seg {
+		o.state.seg.destroy()
 	}
-	if o.model_name_val != '' {
-		unsafe { o.model_name_val.free() }
+	if o.state.model_name_val != '' {
+		unsafe { o.state.model_name_val.free() }
 	}
-	if o.model_ver_val != '' {
-		unsafe { o.model_ver_val.free() }
+	if o.state.model_ver_val != '' {
+		unsafe { o.state.model_ver_val.free() }
 	}
-	o = PerceptionOutput{}
+	unsafe { free(o.state) }
+	o.state = unsafe { nil }
 }
 
 // PerceptionAnalyzeFn runs an external perception model on frame under policy, returning owned PerceptionOutput.
@@ -392,9 +556,7 @@ pub fn (p PerceptionProviderRef) validate() ! {
 	}
 }
 
-// PerceptionReport is an owned, non-authoritative probabilistic perception result with model provenance and drift status.
-// Call destroy() idempotently under -gc none.
-pub struct PerceptionReport {
+struct PerceptionReportState {
 mut:
 	model_name_val string
 	model_ver_val  string
@@ -406,97 +568,141 @@ mut:
 	drift_val      DriftStatus
 	unc_score      f64
 	has_seg        bool
-	initialized    bool
 	detections     []Detection
 	seg            Segmentation
 }
 
+// PerceptionReport is an owned, non-authoritative probabilistic perception result with model provenance and drift status.
+// Call destroy() idempotently under -gc none.
+pub struct PerceptionReport {
+mut:
+	state &PerceptionReportState = unsafe { nil }
+}
+
 // is_valid reports whether r is initialized and not destroyed.
 pub fn (r &PerceptionReport) is_valid() bool {
-	return r.initialized
+	return r.state != unsafe { nil }
 }
 
 // model_name returns a borrowed view of r's model name.
 pub fn (r &PerceptionReport) model_name() string {
-	return r.model_name_val
+	if r.state == unsafe { nil } {
+		return ''
+	}
+	return r.state.model_name_val
 }
 
 // model_version returns a borrowed view of r's model version.
 pub fn (r &PerceptionReport) model_version() string {
-	return r.model_ver_val
+	if r.state == unsafe { nil } {
+		return ''
+	}
+	return r.state.model_ver_val
 }
 
 // model_digest returns r's SHA-256 model Digest.
 pub fn (r &PerceptionReport) model_digest() inspect.Digest {
-	return r.digest_val
+	if r.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return r.state.digest_val
 }
 
 // source_frame returns r's sensor coordinate FrameId.
 pub fn (r &PerceptionReport) source_frame() spatial.FrameId {
-	return r.frame_val
+	if r.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return r.state.frame_val
 }
 
 // observed_at returns r's SampleTime inherited from the analyzed sensor frame.
 pub fn (r &PerceptionReport) observed_at() provenance.SampleTime {
-	return r.obs_at
+	if r.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return r.state.obs_at
 }
 
 // quality returns r's conservatively validated Quality.
 pub fn (r &PerceptionReport) quality() quality.Quality {
-	return r.qual_val
+	if r.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return r.state.qual_val
 }
 
 // drift returns r's observed DriftStatus.
 pub fn (r &PerceptionReport) drift() DriftStatus {
-	return r.drift_val
+	if r.state == unsafe { nil } {
+		return .unset
+	}
+	return r.state.drift_val
 }
 
 // uncertainty_score returns r's scalar uncertainty score in [0, 1].
 pub fn (r &PerceptionReport) uncertainty_score() f64 {
-	return r.unc_score
+	if r.state == unsafe { nil } {
+		return 0.0
+	}
+	return r.state.unc_score
 }
 
 // detection_count returns the number of detections in r.
 pub fn (r &PerceptionReport) detection_count() int {
-	return r.detections.len
+	if r.state == unsafe { nil } {
+		return 0
+	}
+	return r.state.detections.len
 }
 
 // detection_at returns an owned clone of the Detection at index.
 pub fn (r &PerceptionReport) detection_at(index int) !Detection {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if r.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized perception report')
+	}
+	if index < 0 || index >= r.state.detections.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'detection index out of bounds')
+	}
+	return r.state.detections[index].clone()
 }
 
 // has_segmentation reports whether r contains a Segmentation mask.
 pub fn (r &PerceptionReport) has_segmentation() bool {
-	return r.initialized && r.has_seg
+	return r.state != unsafe { nil } && r.state.has_seg
 }
 
 // segmentation_clone returns an owned clone of r's Segmentation mask.
 pub fn (r &PerceptionReport) segmentation_clone() !Segmentation {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if r.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized perception report')
+	}
+	if !r.state.has_seg {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'perception report has no segmentation')
+	}
+	return r.state.seg.clone()
 }
 
 // destroy releases owned detections, segmentation, and strings idempotently under -gc none.
 pub fn (mut r PerceptionReport) destroy() {
-	if !r.initialized {
+	if r.state == unsafe { nil } {
 		return
 	}
-	r.initialized = false
-	for i := 0; i < r.detections.len; i++ {
-		r.detections[i].destroy()
+	for i := 0; i < r.state.detections.len; i++ {
+		r.state.detections[i].destroy()
 	}
-	unsafe { r.detections.free() }
-	if r.has_seg {
-		r.seg.destroy()
+	unsafe { r.state.detections.free() }
+	if r.state.has_seg {
+		r.state.seg.destroy()
 	}
-	if r.model_name_val != '' {
-		unsafe { r.model_name_val.free() }
+	if r.state.model_name_val != '' {
+		unsafe { r.state.model_name_val.free() }
 	}
-	if r.model_ver_val != '' {
-		unsafe { r.model_ver_val.free() }
+	if r.state.model_ver_val != '' {
+		unsafe { r.state.model_ver_val.free() }
 	}
-	r = PerceptionReport{}
+	unsafe { free(r.state) }
+	r.state = unsafe { nil }
 }
 
 // Analyzer enforces PerceptionPolicy, freshness, model digest, and quality non-upgrade over PerceptionProviderRef.
@@ -513,7 +719,11 @@ pub fn new_analyzer(policy PerceptionPolicy, provider PerceptionProviderRef) !An
 	policy.validate()!
 	provider.validate()!
 	_ = robotics.version
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return Analyzer{
+		policy:      policy
+		provider:    provider
+		initialized: true
+	}
 }
 
 // is_valid reports whether a is initialized and not destroyed.
@@ -521,12 +731,148 @@ pub fn (a &Analyzer) is_valid() bool {
 	return a.initialized
 }
 
+fn translate_ctx_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'perception context deadline exceeded')
+	}
+	return errors.new_literal(err_canceled, .canceled, 'perception context canceled')
+}
+
+fn copy_detection_owned(d &Detection) Detection {
+	return d.clone()
+}
+
 // analyze validates frame freshness and invokes the provider while enforcing quality non-upgrade and policy caps.
 pub fn (a &Analyzer) analyze(mut ctx bctx.Context, frame &sensors.CalibratedFrame, now provenance.SampleTime) !PerceptionReport {
-	_ = ctx
-	_ = frame
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized perception analyzer')
+	}
+	ctx.check() or {
+		return translate_ctx_error(err)
+	}
+	if frame == unsafe { nil } || !frame.is_valid() || !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid calibrated frame or timestamp')
+	}
+	sf := frame.sensor_frame_ref()
+	if !sf.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sensor frame')
+	}
+	obs_at := sf.observed_at()
+	if !obs_at.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'frame and now clock domain mismatch')
+	}
+	cmp := obs_at.compare_in_domain(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'frame timestamp comparison failed')
+	}
+	if cmp > 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'frame observed_at is in the future')
+	}
+	age := obs_at.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute frame age')
+	}
+	if i64(age) > i64(a.policy.max_frame_age) {
+		return errors.new_literal(err_stale_frame, .timeout, 'input frame exceeds max_frame_age')
+	}
+
+	mut out := a.provider.analyze_fn(a.provider.self, mut ctx, frame, a.policy) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded || code == err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'perception provider deadline exceeded')
+		}
+		if code == bctx.err_canceled || code == err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'perception provider canceled')
+		}
+		if code == err_limit_exceeded {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'perception provider output exceeded limit')
+		}
+		if code == err_decompression_bomb {
+			return errors.new_literal(err_decompression_bomb, .limit_exceeded, 'perception provider segmentation failed decompression-bomb check')
+		}
+		return errors.new_literal(err_provider_failed, .unavailable, 'perception provider failed')
+	}
+	defer {
+		out.destroy()
+	}
+	if out.state == unsafe { nil } {
+		return errors.new_literal(err_provider_failed, .unavailable, 'perception provider returned uninitialized output')
+	}
+	if a.policy.require_model_digest && !out.state.digest_val.is_valid() {
+		return errors.new_literal(err_missing_model_digest, .invalid_input, 'model digest required by policy')
+	}
+	if out.state.detections.len > a.policy.max_detections {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'detections exceed max_detections')
+	}
+	if out.state.has_seg {
+		if !out.state.seg.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid segmentation in perception output')
+		}
+		if out.state.seg.data_len() > a.policy.max_mask_bytes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'segmentation mask exceeds max_mask_bytes')
+		}
+	}
+
+	in_q := sf.quality()
+	out_q := out.state.qual_val
+	if !out_q.is_valid() || out_q.severity() < in_q.severity()
+		|| (out_q.flags() & in_q.flags()) != in_q.flags() {
+		return errors.new_literal(err_quality_upgrade_forbidden, .conflict, 'perception output cannot upgrade input quality or strip flags')
+	}
+
+	mut dets := []Detection{cap: out.state.detections.len}
+	unsafe { dets.flags.set(.noslices) }
+	mut seg := Segmentation{}
+	mut ok := false
+	defer {
+		if !ok {
+			for i := 0; i < dets.len; i++ {
+				dets[i].destroy()
+			}
+			unsafe { dets.free() }
+			seg.destroy()
+		}
+	}
+	for i := 0; i < out.state.detections.len; i++ {
+		if !out.state.detections[i].is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid detection in perception output')
+		}
+		det_q := out.state.detections[i].quality()
+		if !det_q.is_valid() || det_q.severity() < in_q.severity()
+			|| (det_q.flags() & in_q.flags()) != in_q.flags() {
+			return errors.new_literal(err_quality_upgrade_forbidden, .conflict, 'perception detection cannot upgrade input quality or strip flags')
+		}
+		mut cloned := copy_detection_owned(&out.state.detections[i])
+		if cloned.confidence() < a.policy.min_confidence {
+			cloned.state.unknown_val = true
+		}
+		dets << cloned
+	}
+	if out.state.has_seg {
+		seg = out.state.seg.clone()
+	}
+
+	rep := PerceptionReport{
+		state: &PerceptionReportState{
+			model_name_val: out.state.model_name_val.clone()
+			model_ver_val:  out.state.model_ver_val.clone()
+			digest_val:     out.state.digest_val
+			modality_val:   out.state.modality_val
+			frame_val:      sf.frame()
+			obs_at:         obs_at
+			qual_val:       out_q
+			drift_val:      out.state.drift_val
+			unc_score:      out.state.unc_score
+			has_seg:        out.state.has_seg
+			detections:     dets
+			seg:            seg
+		}
+	}
+	ok = true
+	return rep
 }
 
 // destroy invalidates a idempotently under -gc none.

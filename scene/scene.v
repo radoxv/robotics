@@ -95,88 +95,142 @@ pub fn (s AssetRefSpec) validate() ! {
 	}
 }
 
+struct AssetRefState {
+mut:
+	id_val     string
+	path_val   string
+	format_val AssetFormat
+	digest_val inspect.Digest
+	size_val   u64
+	issuer_val string
+}
+
 // AssetRef is an owned sandbox-verified digital-twin asset reference with SHA-256 digest.
 // Call destroy() idempotently under -gc none.
 pub struct AssetRef {
 mut:
-	id_val      string
-	path_val    string
-	format_val  AssetFormat
-	digest_val  inspect.Digest
-	size_val    u64
-	issuer_val  string
-	initialized bool
+	state &AssetRefState = unsafe { nil }
 }
 
 // new_asset_ref validates spec strictly against sandbox, rejecting traversal and root escapes.
 pub fn new_asset_ref(spec AssetRefSpec, sandbox AssetSandboxPolicy) !AssetRef {
 	sandbox.validate()!
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !security.is_canonical_path(spec.canonical_path)
+		|| !security.path_contains(sandbox.allowed_root, spec.canonical_path) {
+		return errors.new_literal(err_sandbox_violation, .conflict, 'asset path violates sandbox policy')
+	}
+	spec.validate()!
+	if spec.size_bytes > sandbox.max_asset_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'asset size exceeds sandbox max_asset_bytes')
+	}
+	return AssetRef{
+		state: &AssetRefState{
+			id_val:     spec.asset_id.clone()
+			path_val:   spec.canonical_path.clone()
+			format_val: spec.format
+			digest_val: spec.digest
+			size_val:   spec.size_bytes
+			issuer_val: spec.provenance_issuer.clone()
+		}
+	}
 }
 
 // is_valid reports whether a is initialized and not destroyed.
 pub fn (a &AssetRef) is_valid() bool {
-	return a.initialized
+	return a.state != unsafe { nil }
 }
 
 // asset_id returns a borrowed view of a's identifier.
 pub fn (a &AssetRef) asset_id() string {
-	return a.id_val
+	if a.state == unsafe { nil } {
+		return ''
+	}
+	return a.state.id_val
 }
 
 // canonical_path returns a borrowed view of a's sandboxed canonical path.
 pub fn (a &AssetRef) canonical_path() string {
-	return a.path_val
+	if a.state == unsafe { nil } {
+		return ''
+	}
+	return a.state.path_val
 }
 
 // format returns a's AssetFormat.
 pub fn (a &AssetRef) format() AssetFormat {
-	return a.format_val
+	if a.state == unsafe { nil } {
+		return .unset
+	}
+	return a.state.format_val
 }
 
 // digest returns a's SHA-256 Digest.
 pub fn (a &AssetRef) digest() inspect.Digest {
-	return a.digest_val
+	if a.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return a.state.digest_val
 }
 
 // size_bytes returns a's declared byte size.
 pub fn (a &AssetRef) size_bytes() u64 {
-	return a.size_val
+	if a.state == unsafe { nil } {
+		return 0
+	}
+	return a.state.size_val
 }
 
 // provenance_issuer returns a borrowed view of a's provenance issuer.
 pub fn (a &AssetRef) provenance_issuer() string {
-	return a.issuer_val
+	if a.state == unsafe { nil } {
+		return ''
+	}
+	return a.state.issuer_val
 }
 
 // verify_bytes verifies that raw matches a's declared size_bytes and SHA-256 digest.
 pub fn (a &AssetRef) verify_bytes(raw []u8) ! {
-	_ = raw
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if a.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized asset ref')
+	}
+	if u64(raw.len) != a.state.size_val || !inspect.sha256_bytes(raw).equal(a.state.digest_val) {
+		return errors.new_literal(err_digest_mismatch, .corrupt, 'asset bytes fail SHA-256 digest verification')
+	}
 }
 
 // clone returns an independent owned copy of a.
 pub fn (a &AssetRef) clone() AssetRef {
-	return AssetRef{}
+	if a.state == unsafe { nil } {
+		return AssetRef{}
+	}
+	return AssetRef{
+		state: &AssetRefState{
+			id_val:     a.state.id_val.clone()
+			path_val:   a.state.path_val.clone()
+			format_val: a.state.format_val
+			digest_val: a.state.digest_val
+			size_val:   a.state.size_val
+			issuer_val: a.state.issuer_val.clone()
+		}
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
 pub fn (mut a AssetRef) destroy() {
-	if !a.initialized {
+	if a.state == unsafe { nil } {
 		return
 	}
-	a.initialized = false
-	if a.id_val != '' {
-		unsafe { a.id_val.free() }
+	if a.state.id_val != '' {
+		unsafe { a.state.id_val.free() }
 	}
-	if a.path_val != '' {
-		unsafe { a.path_val.free() }
+	if a.state.path_val != '' {
+		unsafe { a.state.path_val.free() }
 	}
-	if a.issuer_val != '' {
-		unsafe { a.issuer_val.free() }
+	if a.state.issuer_val != '' {
+		unsafe { a.state.issuer_val.free() }
 	}
-	a = AssetRef{}
+	unsafe { free(a.state) }
+	a.state = unsafe { nil }
 }
 
 // MaterialSpec supplies borrowed surface material parameters (albedo/roughness/metallic/opacity in [0, 1]).
@@ -223,7 +277,17 @@ mut:
 // new_material validates spec and clones its identifier.
 pub fn new_material(spec MaterialSpec) !Material {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return Material{
+		id_val:      spec.id.clone()
+		kind_val:    spec.kind
+		r_val:       spec.albedo_r
+		g_val:       spec.albedo_g
+		b_val:       spec.albedo_b
+		rough_val:   spec.roughness
+		metal_val:   spec.metallic
+		opacity_val: spec.opacity
+		initialized: true
+	}
 }
 
 // is_valid reports whether m is initialized and not destroyed.
@@ -243,7 +307,20 @@ pub fn (m &Material) kind() MaterialKind {
 
 // clone returns an independent owned copy of m.
 pub fn (m &Material) clone() Material {
-	return Material{}
+	if !m.initialized {
+		return Material{}
+	}
+	return Material{
+		id_val:      m.id_val.clone()
+		kind_val:    m.kind_val
+		r_val:       m.r_val
+		g_val:       m.g_val
+		b_val:       m.b_val
+		rough_val:   m.rough_val
+		metal_val:   m.metal_val
+		opacity_val: m.opacity_val
+		initialized: true
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
@@ -291,85 +368,232 @@ pub fn (s MeshSpec) validate() ! {
 	}
 }
 
+struct MeshState {
+mut:
+	id_val     string
+	frame_val  spatial.FrameId
+	unit_val   units.Unit
+	mat_id_val string
+	bounds_val geometry.Bounds3
+	digest_val inspect.Digest
+	vertices   []geometry.Point3
+	indices    []u32
+}
+
 // Mesh is an owned, sandbox-bounded triangle mesh with precomputed Bounds3 and SHA-256 digest.
 // Call destroy() idempotently under -gc none.
 pub struct Mesh {
 mut:
-	id_val      string
-	frame_val   spatial.FrameId
-	unit_val    units.Unit
-	mat_id_val  string
-	bounds_val  geometry.Bounds3
-	digest_val  inspect.Digest
-	initialized bool
-	vertices    []geometry.Point3
-	indices     []u32
+	state &MeshState = unsafe { nil }
+}
+
+fn append_u32_le(mut buf []u8, v u32) {
+	buf << u8(v & u32(0xff))
+	buf << u8((v >> 8) & u32(0xff))
+	buf << u8((v >> 16) & u32(0xff))
+	buf << u8((v >> 24) & u32(0xff))
+}
+
+fn append_u64_le(mut buf []u8, v u64) {
+	for i := 0; i < 8; i++ {
+		buf << u8((v >> u64(i * 8)) & u64(0xff))
+	}
+}
+
+fn append_f64_le(mut buf []u8, v f64) {
+	norm := if v == 0.0 { 0.0 } else { v }
+	append_u64_le(mut buf, math.f64_bits(norm))
+}
+
+fn append_str_len(mut buf []u8, s string) {
+	append_u32_le(mut buf, u32(s.len))
+	for i := 0; i < s.len; i++ {
+		buf << s[i]
+	}
 }
 
 // new_mesh validates vertices, triangle index bounds, unit consistency, and sandbox vertex/triangle limits.
 pub fn new_mesh(spec MeshSpec, sandbox AssetSandboxPolicy) !Mesh {
 	sandbox.validate()!
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	spec.validate()!
+	if spec.vertices.len > sandbox.max_vertices || (spec.indices.len / 3) > sandbox.max_triangles {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mesh exceeds sandbox vertex or triangle limit')
+	}
+	mut min_x := spec.vertices[0].x()
+	mut min_y := spec.vertices[0].y()
+	mut min_z := spec.vertices[0].z()
+	mut max_x := min_x
+	mut max_y := min_y
+	mut max_z := min_z
+	for i := 1; i < spec.vertices.len; i++ {
+		v := spec.vertices[i]
+		if v.x() < min_x {
+			min_x = v.x()
+		}
+		if v.y() < min_y {
+			min_y = v.y()
+		}
+		if v.z() < min_z {
+			min_z = v.z()
+		}
+		if v.x() > max_x {
+			max_x = v.x()
+		}
+		if v.y() > max_y {
+			max_y = v.y()
+		}
+		if v.z() > max_z {
+			max_z = v.z()
+		}
+	}
+	bounds := geometry.new_bounds3(min_x, min_y, min_z, max_x, max_y, max_z, spec.unit)!
+
+	buf_cap := 4 + spec.id.len + 4 + spec.material_id.len + 8 + 4 + spec.vertices.len * 24 + 4 +
+		spec.indices.len * 4
+	mut buf := []u8{cap: buf_cap}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	append_str_len(mut buf, spec.id)
+	append_str_len(mut buf, spec.material_id)
+	append_f64_le(mut buf, spec.unit.scale())
+	append_u32_le(mut buf, u32(spec.vertices.len))
+	for v in spec.vertices {
+		append_f64_le(mut buf, v.x())
+		append_f64_le(mut buf, v.y())
+		append_f64_le(mut buf, v.z())
+	}
+	append_u32_le(mut buf, u32(spec.indices.len))
+	for idx in spec.indices {
+		append_u32_le(mut buf, idx)
+	}
+	dig := inspect.sha256_bytes(buf)
+
+	mut verts := []geometry.Point3{cap: spec.vertices.len}
+	unsafe { verts.flags.set(.noslices) }
+	for v in spec.vertices {
+		verts << v
+	}
+	mut idxs := []u32{cap: spec.indices.len}
+	unsafe { idxs.flags.set(.noslices) }
+	for idx in spec.indices {
+		idxs << idx
+	}
+
+	return Mesh{
+		state: &MeshState{
+			id_val:     spec.id.clone()
+			frame_val:  spec.frame
+			unit_val:   spec.unit
+			mat_id_val: if spec.material_id != '' { spec.material_id.clone() } else { '' }
+			bounds_val: bounds
+			digest_val: dig
+			vertices:   verts
+			indices:    idxs
+		}
+	}
 }
 
 // is_valid reports whether m is initialized and not destroyed.
 pub fn (m &Mesh) is_valid() bool {
-	return m.initialized
+	return m.state != unsafe { nil }
 }
 
 // id returns a borrowed view of m's identifier.
 pub fn (m &Mesh) id() string {
-	return m.id_val
+	if m.state == unsafe { nil } {
+		return ''
+	}
+	return m.state.id_val
 }
 
 // unit returns m's physical length Unit.
 pub fn (m &Mesh) unit() units.Unit {
-	return m.unit_val
+	if m.state == unsafe { nil } {
+		return units.Unit{}
+	}
+	return m.state.unit_val
 }
 
 // vertex_count returns the number of vertices in m.
 pub fn (m &Mesh) vertex_count() int {
-	return m.vertices.len
+	if m.state == unsafe { nil } {
+		return 0
+	}
+	return m.state.vertices.len
 }
 
 // triangle_count returns the number of triangles in m.
 pub fn (m &Mesh) triangle_count() int {
-	return m.indices.len / 3
+	if m.state == unsafe { nil } {
+		return 0
+	}
+	return m.state.indices.len / 3
 }
 
 // bounds returns m's axis-aligned 3D bounding box.
 pub fn (m &Mesh) bounds() geometry.Bounds3 {
-	return m.bounds_val
+	if m.state == unsafe { nil } {
+		return geometry.Bounds3{}
+	}
+	return m.state.bounds_val
 }
 
 // digest returns m's SHA-256 geometry Digest.
 pub fn (m &Mesh) digest() inspect.Digest {
-	return m.digest_val
+	if m.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return m.state.digest_val
 }
 
 // clone returns an independent owned copy of m.
 pub fn (m &Mesh) clone() Mesh {
-	return Mesh{}
+	if m.state == unsafe { nil } {
+		return Mesh{}
+	}
+	mut verts := []geometry.Point3{cap: m.state.vertices.len}
+	unsafe { verts.flags.set(.noslices) }
+	for v in m.state.vertices {
+		verts << v
+	}
+	mut idxs := []u32{cap: m.state.indices.len}
+	unsafe { idxs.flags.set(.noslices) }
+	for idx in m.state.indices {
+		idxs << idx
+	}
+	return Mesh{
+		state: &MeshState{
+			id_val:     m.state.id_val.clone()
+			frame_val:  m.state.frame_val
+			unit_val:   m.state.unit_val
+			mat_id_val: if m.state.mat_id_val != '' { m.state.mat_id_val.clone() } else { '' }
+			bounds_val: m.state.bounds_val
+			digest_val: m.state.digest_val
+			vertices:   verts
+			indices:    idxs
+		}
+	}
 }
 
 // destroy releases owned mesh arrays and strings idempotently under -gc none.
 pub fn (mut m Mesh) destroy() {
-	if !m.initialized {
+	if m.state == unsafe { nil } {
 		return
 	}
-	m.initialized = false
 	unsafe {
-		m.vertices.free()
-		m.indices.free()
+		m.state.vertices.free()
+		m.state.indices.free()
 	}
-	if m.id_val != '' {
-		unsafe { m.id_val.free() }
+	if m.state.id_val != '' {
+		unsafe { m.state.id_val.free() }
 	}
-	if m.mat_id_val != '' {
-		unsafe { m.mat_id_val.free() }
+	if m.state.mat_id_val != '' {
+		unsafe { m.state.mat_id_val.free() }
 	}
-	m = Mesh{}
+	unsafe { free(m.state) }
+	m.state = unsafe { nil }
 }
 
 // SceneNodeSpec supplies borrowed parameters to upsert a node in a Scene.
@@ -393,9 +617,7 @@ pub fn (s SceneNodeSpec) validate() ! {
 	}
 }
 
-// SceneNode is an owned node entry in a Scene or SceneSnapshot.
-// Call destroy() idempotently under -gc none.
-pub struct SceneNode {
+struct SceneNodeState {
 mut:
 	id_val        string
 	parent_id_val string
@@ -404,63 +626,105 @@ mut:
 	mesh_id_val   string
 	asset_id_val  string
 	rev_val       state.Revision
-	initialized   bool
+}
+
+// SceneNode is an owned node entry in a Scene or SceneSnapshot.
+// Call destroy() idempotently under -gc none.
+pub struct SceneNode {
+mut:
+	state &SceneNodeState = unsafe { nil }
 }
 
 // is_valid reports whether n is initialized and not destroyed.
 pub fn (n &SceneNode) is_valid() bool {
-	return n.initialized
+	return n.state != unsafe { nil }
 }
 
 // id returns a borrowed view of n's identifier.
 pub fn (n &SceneNode) id() string {
-	return n.id_val
+	if n.state == unsafe { nil } {
+		return ''
+	}
+	return n.state.id_val
 }
 
 // parent_id returns a borrowed view of n's parent node identifier (empty for root children).
 pub fn (n &SceneNode) parent_id() string {
-	return n.parent_id_val
+	if n.state == unsafe { nil } {
+		return ''
+	}
+	return n.state.parent_id_val
 }
 
 // frame returns n's FrameId.
 pub fn (n &SceneNode) frame() spatial.FrameId {
-	return n.frame_val
+	if n.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return n.state.frame_val
 }
 
 // local_transform returns n's local spatial.Transform.
 pub fn (n &SceneNode) local_transform() spatial.Transform {
-	return n.tr_val
+	if n.state == unsafe { nil } {
+		return spatial.Transform{}
+	}
+	return n.state.tr_val
 }
 
 // revision returns n's last-modified state.Revision.
 pub fn (n &SceneNode) revision() state.Revision {
-	return n.rev_val
+	if n.state == unsafe { nil } {
+		return state.Revision{}
+	}
+	return n.state.rev_val
 }
 
 // clone returns an independent owned copy of n.
 pub fn (n &SceneNode) clone() SceneNode {
-	return SceneNode{}
+	if n.state == unsafe { nil } {
+		return SceneNode{}
+	}
+	return SceneNode{
+		state: &SceneNodeState{
+			id_val:        n.state.id_val.clone()
+			parent_id_val: if n.state.parent_id_val != '' {
+				n.state.parent_id_val.clone()
+			} else {
+				''
+			}
+			frame_val:     n.state.frame_val
+			tr_val:        n.state.tr_val
+			mesh_id_val:   if n.state.mesh_id_val != '' { n.state.mesh_id_val.clone() } else { '' }
+			asset_id_val:  if n.state.asset_id_val != '' {
+				n.state.asset_id_val.clone()
+			} else {
+				''
+			}
+			rev_val:       n.state.rev_val
+		}
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
 pub fn (mut n SceneNode) destroy() {
-	if !n.initialized {
+	if n.state == unsafe { nil } {
 		return
 	}
-	n.initialized = false
-	if n.id_val != '' {
-		unsafe { n.id_val.free() }
+	if n.state.id_val != '' {
+		unsafe { n.state.id_val.free() }
 	}
-	if n.parent_id_val != '' {
-		unsafe { n.parent_id_val.free() }
+	if n.state.parent_id_val != '' {
+		unsafe { n.state.parent_id_val.free() }
 	}
-	if n.mesh_id_val != '' {
-		unsafe { n.mesh_id_val.free() }
+	if n.state.mesh_id_val != '' {
+		unsafe { n.state.mesh_id_val.free() }
 	}
-	if n.asset_id_val != '' {
-		unsafe { n.asset_id_val.free() }
+	if n.state.asset_id_val != '' {
+		unsafe { n.state.asset_id_val.free() }
 	}
-	n = SceneNode{}
+	unsafe { free(n.state) }
+	n.state = unsafe { nil }
 }
 
 // SceneConfig configures a versioned digital-twin Scene. Zero value fails validate().
@@ -487,9 +751,7 @@ pub fn (c SceneConfig) validate() ! {
 	c.sandbox.validate()!
 }
 
-// SceneSnapshot is an immutable versioned point-in-time snapshot of a Scene preserving coordinate Convention.
-// Call destroy() idempotently under -gc none.
-pub struct SceneSnapshot {
+struct SceneSnapshotState {
 mut:
 	scene_id_val string
 	root_val     spatial.FrameId
@@ -499,76 +761,115 @@ mut:
 	digest_val   inspect.Digest
 	mesh_cnt     int
 	asset_cnt    int
-	initialized  bool
 	nodes        []SceneNode
+}
+
+// SceneSnapshot is an immutable versioned point-in-time snapshot of a Scene preserving coordinate Convention.
+// Call destroy() idempotently under -gc none.
+pub struct SceneSnapshot {
+mut:
+	state &SceneSnapshotState = unsafe { nil }
 }
 
 // is_valid reports whether s is initialized and not destroyed.
 pub fn (s &SceneSnapshot) is_valid() bool {
-	return s.initialized
+	return s.state != unsafe { nil }
 }
 
 // scene_id returns a borrowed view of s's scene identifier.
 pub fn (s &SceneSnapshot) scene_id() string {
-	return s.scene_id_val
+	if s.state == unsafe { nil } {
+		return ''
+	}
+	return s.state.scene_id_val
 }
 
 // root_frame returns s's root FrameId.
 pub fn (s &SceneSnapshot) root_frame() spatial.FrameId {
-	return s.root_val
+	if s.state == unsafe { nil } {
+		return spatial.FrameId{}
+	}
+	return s.state.root_val
 }
 
 // unit returns s's physical length Unit.
 pub fn (s &SceneSnapshot) unit() units.Unit {
-	return s.unit_val
+	if s.state == unsafe { nil } {
+		return units.Unit{}
+	}
+	return s.state.unit_val
 }
 
 // convention returns s's physical coordinate-axis Convention.
 pub fn (s &SceneSnapshot) convention() robotics.Convention {
-	return s.conv_val
+	if s.state == unsafe { nil } {
+		return .unset
+	}
+	return s.state.conv_val
 }
 
 // revision returns s's monotonic state.Revision.
 pub fn (s &SceneSnapshot) revision() state.Revision {
-	return s.rev_val
+	if s.state == unsafe { nil } {
+		return state.Revision{}
+	}
+	return s.state.rev_val
 }
 
 // digest returns s's deterministic SHA-256 snapshot Digest.
 pub fn (s &SceneSnapshot) digest() inspect.Digest {
-	return s.digest_val
+	if s.state == unsafe { nil } {
+		return inspect.Digest{}
+	}
+	return s.state.digest_val
 }
 
 // node_count returns the number of nodes in s.
 pub fn (s &SceneSnapshot) node_count() int {
-	return s.nodes.len
+	if s.state == unsafe { nil } {
+		return 0
+	}
+	return s.state.nodes.len
 }
 
 // node_at returns an owned clone of the SceneNode at index.
 pub fn (s &SceneSnapshot) node_at(index int) !SceneNode {
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene snapshot')
+	}
+	if index < 0 || index >= s.state.nodes.len {
+		return errors.new_literal(err_not_found, .not_found, 'scene snapshot node index out of bounds')
+	}
+	return s.state.nodes[index].clone()
 }
 
 // find_node returns an owned clone of the node matching id, or none if absent.
 pub fn (s &SceneSnapshot) find_node(id string) ?SceneNode {
-	_ = id
+	if s.state == unsafe { nil } || id == '' {
+		return none
+	}
+	for i := 0; i < s.state.nodes.len; i++ {
+		if s.state.nodes[i].state.id_val == id {
+			return s.state.nodes[i].clone()
+		}
+	}
 	return none
 }
 
 // destroy releases owned nodes and strings idempotently under -gc none.
 pub fn (mut s SceneSnapshot) destroy() {
-	if !s.initialized {
+	if s.state == unsafe { nil } {
 		return
 	}
-	s.initialized = false
-	for i := 0; i < s.nodes.len; i++ {
-		s.nodes[i].destroy()
+	for i := 0; i < s.state.nodes.len; i++ {
+		s.state.nodes[i].destroy()
 	}
-	unsafe { s.nodes.free() }
-	if s.scene_id_val != '' {
-		unsafe { s.scene_id_val.free() }
+	unsafe { s.state.nodes.free() }
+	if s.state.scene_id_val != '' {
+		unsafe { s.state.scene_id_val.free() }
 	}
-	s = SceneSnapshot{}
+	unsafe { free(s.state) }
+	s.state = unsafe { nil }
 }
 
 struct SceneState {
@@ -592,7 +893,43 @@ mut:
 // new_scene allocates an empty validated Scene at revision 1.
 pub fn new_scene(cfg SceneConfig) !Scene {
 	cfg.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	cloned_cfg := SceneConfig{
+		scene_id:      cfg.scene_id.clone()
+		root_frame:    cfg.root_frame
+		unit:          cfg.unit
+		convention:    cfg.convention
+		max_nodes:     cfg.max_nodes
+		max_meshes:    cfg.max_meshes
+		max_materials: cfg.max_materials
+		max_assets:    cfg.max_assets
+		sandbox:       AssetSandboxPolicy{
+			allowed_root:         cfg.sandbox.allowed_root.clone()
+			max_asset_bytes:      cfg.sandbox.max_asset_bytes
+			max_vertices:         cfg.sandbox.max_vertices
+			max_triangles:        cfg.sandbox.max_triangles
+			require_digest_match: cfg.sandbox.require_digest_match
+		}
+	}
+	mut assets := []AssetRef{cap: cfg.max_assets}
+	unsafe { assets.flags.set(.noslices) }
+	mut materials := []Material{cap: cfg.max_materials}
+	unsafe { materials.flags.set(.noslices) }
+	mut meshes := []Mesh{cap: cfg.max_meshes}
+	unsafe { meshes.flags.set(.noslices) }
+	mut nodes := []SceneNode{cap: cfg.max_nodes}
+	unsafe { nodes.flags.set(.noslices) }
+	mut st := &SceneState{
+		cfg:       cloned_cfg
+		rev:       state.new_revision(1)
+		assets:    assets
+		materials: materials
+		meshes:    meshes
+		nodes:     nodes
+	}
+	st.mtx.init()
+	return Scene{
+		state: st
+	}
 }
 
 // is_valid reports whether sc is initialized and not destroyed.
@@ -600,34 +937,240 @@ pub fn (sc &Scene) is_valid() bool {
 	return sc.state != unsafe { nil }
 }
 
+fn (st &SceneState) find_asset_idx(id string) int {
+	for i := 0; i < st.assets.len; i++ {
+		if st.assets[i].state.id_val == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (st &SceneState) find_material_idx(id string) int {
+	for i := 0; i < st.materials.len; i++ {
+		if st.materials[i].id_val == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (st &SceneState) find_mesh_idx(id string) int {
+	for i := 0; i < st.meshes.len; i++ {
+		if st.meshes[i].state.id_val == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (st &SceneState) find_node_idx(id string) int {
+	for i := 0; i < st.nodes.len; i++ {
+		if st.nodes[i].state.id_val == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (mut st SceneState) advance_rev() !state.Revision {
+	next_r := st.rev.next() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'scene revision overflow')
+	}
+	st.rev = next_r
+	return next_r
+}
+
 // register_asset registers a sandbox-verified AssetRef and advances Scene revision.
 pub fn (mut sc Scene) register_asset(asset &AssetRef) !state.Revision {
-	_ = asset
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	if asset == unsafe { nil } || !asset.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized asset ref')
+	}
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	if !security.path_contains(sc.state.cfg.sandbox.allowed_root, asset.state.path_val) {
+		return errors.new_literal(err_sandbox_violation, .conflict, 'asset path violates scene sandbox policy')
+	}
+	if asset.state.size_val > sc.state.cfg.sandbox.max_asset_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'asset exceeds scene max_asset_bytes')
+	}
+	if sc.state.find_asset_idx(asset.state.id_val) >= 0 {
+		return errors.new_literal(err_duplicate_id, .conflict, 'duplicate asset id')
+	}
+	if sc.state.assets.len >= sc.state.cfg.max_assets {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_assets exceeded')
+	}
+	rev := sc.state.advance_rev()!
+	sc.state.assets << asset.clone()
+	return rev
 }
 
 // register_material registers a validated Material and advances Scene revision.
 pub fn (mut sc Scene) register_material(mat &Material) !state.Revision {
-	_ = mat
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	if mat == unsafe { nil } || !mat.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized material')
+	}
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	if sc.state.find_material_idx(mat.id_val) >= 0 {
+		return errors.new_literal(err_duplicate_id, .conflict, 'duplicate material id')
+	}
+	if sc.state.materials.len >= sc.state.cfg.max_materials {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_materials exceeded')
+	}
+	rev := sc.state.advance_rev()!
+	sc.state.materials << mat.clone()
+	return rev
 }
 
 // register_mesh registers a validated Mesh matching Scene unit and advances Scene revision.
 pub fn (mut sc Scene) register_mesh(mesh &Mesh) !state.Revision {
-	_ = mesh
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	if mesh == unsafe { nil } || !mesh.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized mesh')
+	}
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	if !mesh.state.unit_val.dimension().equals(sc.state.cfg.unit.dimension())
+		|| mesh.state.unit_val.scale() != sc.state.cfg.unit.scale() {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'mesh unit mismatches scene unit')
+	}
+	if mesh.state.vertices.len > sc.state.cfg.sandbox.max_vertices
+		|| (mesh.state.indices.len / 3) > sc.state.cfg.sandbox.max_triangles {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mesh exceeds scene sandbox limits')
+	}
+	if mesh.state.mat_id_val != '' && sc.state.find_material_idx(mesh.state.mat_id_val) < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'mesh material not registered in scene')
+	}
+	if sc.state.find_mesh_idx(mesh.state.id_val) >= 0 {
+		return errors.new_literal(err_duplicate_id, .conflict, 'duplicate mesh id')
+	}
+	if sc.state.meshes.len >= sc.state.cfg.max_meshes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_meshes exceeded')
+	}
+	rev := sc.state.advance_rev()!
+	sc.state.meshes << mesh.clone()
+	return rev
 }
 
 // upsert_node inserts or updates a node while rejecting cycles, missing references, and unit mismatches.
 pub fn (mut sc Scene) upsert_node(spec SceneNodeSpec) !state.Revision {
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	spec.validate()!
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	if !spec.local_transform.unit().dimension().equals(sc.state.cfg.unit.dimension())
+		|| spec.local_transform.unit().scale() != sc.state.cfg.unit.scale() {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'node local_transform unit mismatches scene unit')
+	}
+	if spec.parent_id != '' {
+		if sc.state.find_node_idx(spec.parent_id) < 0 {
+			return errors.new_literal(err_not_found, .not_found, 'parent node not found')
+		}
+		mut cur_id := spec.parent_id
+		for _ in 0 .. sc.state.nodes.len + 1 {
+			if cur_id == spec.id {
+				return errors.new_literal(err_cycle_detected, .conflict, 'node reparenting would create a cycle')
+			}
+			pidx := sc.state.find_node_idx(cur_id)
+			if pidx < 0 {
+				break
+			}
+			next_parent := sc.state.nodes[pidx].state.parent_id_val
+			if next_parent == '' {
+				break
+			}
+			cur_id = next_parent
+		}
+	}
+	mut expected_parent_frame := sc.state.cfg.root_frame
+	if spec.parent_id != '' {
+		pidx := sc.state.find_node_idx(spec.parent_id)
+		expected_parent_frame = sc.state.nodes[pidx].state.frame_val
+	}
+	if !spec.local_transform.parent_frame().equals(expected_parent_frame)
+		|| !spec.local_transform.child_frame().equals(spec.frame) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'node local_transform endpoints must match parent frame and node frame')
+	}
+	if spec.mesh_id != '' && sc.state.find_mesh_idx(spec.mesh_id) < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'mesh not found')
+	}
+	if spec.asset_id != '' && sc.state.find_asset_idx(spec.asset_id) < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'asset not found')
+	}
+
+	existing_idx := sc.state.find_node_idx(spec.id)
+	if existing_idx < 0 && sc.state.nodes.len >= sc.state.cfg.max_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_nodes exceeded')
+	}
+	rev := sc.state.advance_rev()!
+	new_node := SceneNode{
+		state: &SceneNodeState{
+			id_val:        spec.id.clone()
+			parent_id_val: if spec.parent_id != '' { spec.parent_id.clone() } else { '' }
+			frame_val:     spec.frame
+			tr_val:        spec.local_transform
+			mesh_id_val:   if spec.mesh_id != '' { spec.mesh_id.clone() } else { '' }
+			asset_id_val:  if spec.asset_id != '' { spec.asset_id.clone() } else { '' }
+			rev_val:       rev
+		}
+	}
+	if existing_idx >= 0 {
+		sc.state.nodes[existing_idx].destroy()
+		sc.state.nodes[existing_idx] = new_node
+	} else {
+		sc.state.nodes << new_node
+	}
+	return rev
 }
 
 // remove_node removes node id (rejecting removal if children depend on it) and advances revision.
 pub fn (mut sc Scene) remove_node(id string) !state.Revision {
-	_ = id
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	if id == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'node id must not be empty')
+	}
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	idx := sc.state.find_node_idx(id)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'node not found')
+	}
+	for i := 0; i < sc.state.nodes.len; i++ {
+		if sc.state.nodes[i].state.parent_id_val == id {
+			return errors.new_literal(err_cycle_detected, .conflict, 'cannot remove node that has child nodes')
+		}
+	}
+	rev := sc.state.advance_rev()!
+	sc.state.nodes[idx].destroy()
+	for i := idx; i < sc.state.nodes.len - 1; i++ {
+		sc.state.nodes[i] = sc.state.nodes[i + 1]
+	}
+	unsafe { sc.state.nodes.trim(sc.state.nodes.len - 1) }
+	return rev
 }
 
 // revision returns sc's current monotonic state.Revision.
@@ -641,9 +1184,129 @@ pub fn (mut sc Scene) revision() state.Revision {
 	return rev
 }
 
+fn clone_scene_node(n &SceneNode) SceneNode {
+	return n.clone()
+}
+
 // snapshot captures an immutable digested SceneSnapshot of sc.
 pub fn (mut sc Scene) snapshot() !SceneSnapshot {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if sc.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scene')
+	}
+	sc.state.mtx.lock()
+	defer {
+		sc.state.mtx.unlock()
+	}
+	tag := 'robotics.scene.snapshot.v1'
+	root_frame_name := sc.state.cfg.root_frame.name()
+	defer {
+		if root_frame_name != '' {
+			unsafe { root_frame_name.free() }
+		}
+	}
+	mut buf_cap := tag.len + 4 + sc.state.cfg.scene_id.len + 4 + root_frame_name.len + 32 + 4 + 8 +
+		4 + 4 + 4
+	for i := 0; i < sc.state.nodes.len; i++ {
+		n := sc.state.nodes[i].state
+		buf_cap += 4 + n.id_val.len + 4 + n.parent_id_val.len + 16 + 4 + n.mesh_id_val.len + 33 +
+			4 + n.asset_id_val.len + 33 + 56 + 8
+	}
+	mut buf := []u8{cap: buf_cap}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	for i := 0; i < tag.len; i++ {
+		buf << tag[i]
+	}
+	append_str_len(mut buf, sc.state.cfg.scene_id)
+	append_str_len(mut buf, root_frame_name)
+	u_dim := sc.state.cfg.unit.dimension()
+	buf << u8(u_dim.length)
+	buf << u8(u_dim.mass)
+	buf << u8(u_dim.time)
+	buf << u8(u_dim.current)
+	buf << u8(u_dim.temperature)
+	buf << u8(u_dim.amount)
+	buf << u8(u_dim.luminous)
+	buf << u8(u_dim.information)
+	append_f64_le(mut buf, sc.state.cfg.unit.scale())
+	append_f64_le(mut buf, sc.state.cfg.unit.offset())
+	buf << if sc.state.cfg.unit.is_affine() { u8(1) } else { u8(0) }
+	append_u32_le(mut buf, u32(sc.state.cfg.convention))
+	append_u64_le(mut buf, sc.state.rev.value())
+	append_u32_le(mut buf, u32(sc.state.meshes.len))
+	append_u32_le(mut buf, u32(sc.state.assets.len))
+	append_u32_le(mut buf, u32(sc.state.nodes.len))
+	for i := 0; i < sc.state.nodes.len; i++ {
+		n := sc.state.nodes[i].state
+		append_str_len(mut buf, n.id_val)
+		append_str_len(mut buf, n.parent_id_val)
+		n_frame_name := n.frame_val.name()
+		append_str_len(mut buf, n_frame_name)
+		if n_frame_name != '' {
+			unsafe { n_frame_name.free() }
+		}
+		append_str_len(mut buf, n.mesh_id_val)
+		if n.mesh_id_val != '' {
+			midx := sc.state.find_mesh_idx(n.mesh_id_val)
+			if midx >= 0 {
+				buf << u8(1)
+				mdig := sc.state.meshes[midx].digest().bytes()
+				for k := 0; k < 32; k++ {
+					buf << mdig[k]
+				}
+			} else {
+				buf << u8(0)
+			}
+		} else {
+			buf << u8(0)
+		}
+		append_str_len(mut buf, n.asset_id_val)
+		if n.asset_id_val != '' {
+			aidx := sc.state.find_asset_idx(n.asset_id_val)
+			if aidx >= 0 {
+				buf << u8(1)
+				adig := sc.state.assets[aidx].digest().bytes()
+				for k := 0; k < 32; k++ {
+					buf << adig[k]
+				}
+			} else {
+				buf << u8(0)
+			}
+		} else {
+			buf << u8(0)
+		}
+		tr_pos := n.tr_val.translation()
+		tr_rot := n.tr_val.rotation()
+		append_f64_le(mut buf, tr_pos.x())
+		append_f64_le(mut buf, tr_pos.y())
+		append_f64_le(mut buf, tr_pos.z())
+		append_f64_le(mut buf, tr_rot.w())
+		append_f64_le(mut buf, tr_rot.x())
+		append_f64_le(mut buf, tr_rot.y())
+		append_f64_le(mut buf, tr_rot.z())
+		append_u64_le(mut buf, n.rev_val.value())
+	}
+	dig := inspect.sha256_bytes(buf)
+	mut snap_nodes := []SceneNode{cap: sc.state.nodes.len}
+	unsafe { snap_nodes.flags.set(.noslices) }
+	for i := 0; i < sc.state.nodes.len; i++ {
+		snap_nodes << clone_scene_node(&sc.state.nodes[i])
+	}
+	return SceneSnapshot{
+		state: &SceneSnapshotState{
+			scene_id_val: sc.state.cfg.scene_id.clone()
+			root_val:     sc.state.cfg.root_frame
+			unit_val:     sc.state.cfg.unit
+			conv_val:     sc.state.cfg.convention
+			rev_val:      sc.state.rev
+			digest_val:   dig
+			mesh_cnt:     sc.state.meshes.len
+			asset_cnt:    sc.state.assets.len
+			nodes:        snap_nodes
+		}
+	}
 }
 
 fn destroy_scene_state(mut st SceneState) {

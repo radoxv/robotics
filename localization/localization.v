@@ -8,6 +8,7 @@ module localization
 
 import base.errors
 import geometry.spatial
+import kernels.stats
 import kernels.units
 import math
 import observations
@@ -75,58 +76,109 @@ pub fn (c LocalizationConfig) validate() ! {
 	}
 }
 
-// PoseEstimate is the canonical observations.Estimate[spatial.Pose] wrapper with explicit position/angle uncertainty.
-// Single owner; call destroy() idempotently under -gc none.
-pub struct PoseEstimate {
-mut:
+struct PoseEstimateState {
 	pos_std_val f64
 	ang_std_val f64
 	conf_val    f64
 	map_rev_val state.Revision
-	initialized bool
-	est_val     observations.Estimate[spatial.Pose]
+mut:
+	est_val observations.Estimate[spatial.Pose]
+}
+
+// PoseEstimate is the canonical observations.Estimate[spatial.Pose] wrapper with explicit position/angle uncertainty.
+// Single owner; call destroy() idempotently under -gc none.
+pub struct PoseEstimate {
+mut:
+	state &PoseEstimateState = unsafe { nil }
 }
 
 // new_pose_estimate constructs a validated PoseEstimate with 6-DOF diagonal covariance uncertainty, borrowing source and model.
 pub fn new_pose_estimate(pose spatial.Pose, source &provenance.Source, model &provenance.ModelRef, at provenance.SampleTime, qual quality.Quality, position_std f64, angle_std_rad f64, confidence f64, map_rev state.Revision) !PoseEstimate {
-	_ = pose
-	_ = source
-	_ = model
-	_ = at
-	_ = qual
-	_ = position_std
-	_ = angle_std_rad
-	_ = confidence
-	_ = map_rev
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !pose.is_valid() || source == unsafe { nil } || !source.is_valid()
+		|| model == unsafe { nil } || !model.is_valid() || !at.is_valid() || !qual.is_valid()
+		|| !qual.has_value() || !math.is_finite(position_std) || position_std <= 0.0
+		|| !math.is_finite(angle_std_rad) || angle_std_rad <= 0.0
+		|| !math.is_finite(confidence) || confidence < 0.0 || confidence > 1.0 || map_rev.is_zero() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid pose estimate inputs')
+	}
+	pos_var := position_std * position_std
+	ang_var := angle_std_rad * angle_std_rad
+	if !math.is_finite(pos_var) || pos_var <= 0.0 || !math.is_finite(ang_var) || ang_var <= 0.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'pose estimate variance overflow or underflow')
+	}
+	mut vars := [pos_var, pos_var, pos_var, ang_var, ang_var, ang_var]
+	defer {
+		unsafe { vars.free() }
+	}
+	mut cov := uncertainty.new_diagonal_covariance(vars) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to build 6-DOF pose covariance')
+	}
+	defer {
+		cov.destroy()
+	}
+	mut unc := uncertainty.from_covariance(cov) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to wrap pose covariance uncertainty')
+	}
+	defer {
+		unc.destroy()
+	}
+	est := observations.new_estimate[spatial.Pose](pose, *source, *model, at, pose.unit(),
+		qual, unc) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to construct pose observation estimate')
+	}
+	return PoseEstimate{
+		state: &PoseEstimateState{
+			pos_std_val: position_std
+			ang_std_val: angle_std_rad
+			conf_val:    confidence
+			map_rev_val: map_rev
+			est_val:     est
+		}
+	}
 }
 
 // new_unknown_pose_estimate constructs an explicitly absent PoseEstimate with .unknown quality, borrowing source and model.
 pub fn new_unknown_pose_estimate(source &provenance.Source, model &provenance.ModelRef, at provenance.SampleTime, unit units.Unit, reason quality.Reason) !PoseEstimate {
-	_ = source
-	_ = model
-	_ = at
-	_ = unit
-	_ = reason
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if source == unsafe { nil } || !source.is_valid() || model == unsafe { nil }
+		|| !model.is_valid() || !at.is_valid() || !unit.is_valid()
+		|| !unit.dimension().equals(units.unit_meter().dimension()) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid unknown pose estimate inputs')
+	}
+	qual := quality.unknown(reason) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid unknown quality reason')
+	}
+	est := observations.new_absent_estimate[spatial.Pose](*source, *model, at, unit,
+		qual) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to construct absent pose estimate')
+	}
+	return PoseEstimate{
+		state: &PoseEstimateState{
+			est_val: est
+		}
+	}
 }
 
 // is_valid reports whether pe is initialized and not destroyed.
 pub fn (pe &PoseEstimate) is_valid() bool {
-	return pe.initialized
+	return pe.state != unsafe { nil }
 }
 
 // has_pose reports whether pe carries a present spatial.Pose value.
 pub fn (pe &PoseEstimate) has_pose() bool {
-	return pe.initialized && pe.est_val.has_value()
+	return pe.state != unsafe { nil } && pe.state.est_val.has_value()
 }
 
 // pose returns the estimated spatial.Pose, or none when absent.
 pub fn (pe &PoseEstimate) pose() ?spatial.Pose {
-	if !pe.initialized {
+	if pe.state == unsafe { nil } {
 		return none
 	}
-	return pe.est_val.value()
+	return pe.state.est_val.value()
 }
 
 // frame returns the coordinate FrameId of pe's pose, or none when absent.
@@ -137,65 +189,110 @@ pub fn (pe &PoseEstimate) frame() ?spatial.FrameId {
 
 // sample_time returns pe's SampleTime.
 pub fn (pe &PoseEstimate) sample_time() provenance.SampleTime {
-	return pe.est_val.sample_time()
+	if pe.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return pe.state.est_val.sample_time()
 }
 
 // quality returns pe's observation Quality.
 pub fn (pe &PoseEstimate) quality() quality.Quality {
-	return pe.est_val.quality()
+	if pe.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return pe.state.est_val.quality()
 }
 
 // position_std returns pe's isotropic position standard deviation.
 pub fn (pe &PoseEstimate) position_std() f64 {
-	return pe.pos_std_val
+	if pe.state == unsafe { nil } {
+		return 0.0
+	}
+	return pe.state.pos_std_val
 }
 
 // angle_std_rad returns pe's angular standard deviation in radians.
 pub fn (pe &PoseEstimate) angle_std_rad() f64 {
-	return pe.ang_std_val
+	if pe.state == unsafe { nil } {
+		return 0.0
+	}
+	return pe.state.ang_std_val
 }
 
 // confidence returns pe's confidence score in [0, 1].
 pub fn (pe &PoseEstimate) confidence() f64 {
-	return pe.conf_val
+	if pe.state == unsafe { nil } {
+		return 0.0
+	}
+	return pe.state.conf_val
 }
 
 // map_revision returns the map revision against which pe was estimated.
 pub fn (pe &PoseEstimate) map_revision() state.Revision {
-	return pe.map_rev_val
+	if pe.state == unsafe { nil } {
+		return state.Revision{}
+	}
+	return pe.state.map_rev_val
 }
 
 // uncertainty_copy returns an owned copy of pe's underlying observations.uncertainty.Uncertainty.
 pub fn (pe &PoseEstimate) uncertainty_copy() !uncertainty.Uncertainty {
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if pe.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized pose estimate')
+	}
+	return pe.state.est_val.uncertainty_copy() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'pose estimate has no uncertainty')
+	}
 }
 
 // is_fresh_at reports whether pe is within max_age at now in the same clock domain.
 pub fn (pe &PoseEstimate) is_fresh_at(now provenance.SampleTime, max_age time.Duration) !bool {
-	_ = now
-	_ = max_age
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if pe.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized pose estimate')
+	}
+	if !now.is_valid() || i64(max_age) < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp or max_age')
+	}
+	st := pe.state.est_val.sample_time()
+	if !st.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch')
+	}
+	age := st.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_future_timestamp, .invalid_input, 'pose estimate timestamp lies in the future')
+	}
+	return i64(age) <= i64(max_age)
 }
 
 // clone returns an independent owned copy of pe.
 pub fn (pe &PoseEstimate) clone() PoseEstimate {
-	return PoseEstimate{}
+	if pe.state == unsafe { nil } {
+		return PoseEstimate{}
+	}
+	return PoseEstimate{
+		state: &PoseEstimateState{
+			pos_std_val: pe.state.pos_std_val
+			ang_std_val: pe.state.ang_std_val
+			conf_val:    pe.state.conf_val
+			map_rev_val: pe.state.map_rev_val
+			est_val:     pe.state.est_val.clone()
+		}
+	}
 }
 
 // destroy releases the underlying Estimate idempotently under -gc none.
 pub fn (mut pe PoseEstimate) destroy() {
-	if !pe.initialized {
+	if pe.state == unsafe { nil } {
 		return
 	}
-	pe.initialized = false
-	pe.est_val.destroy()
-	pe = PoseEstimate{}
+	mut st := pe.state
+	pe.state = unsafe { nil }
+	st.est_val.destroy()
+	unsafe { free(st) }
 }
 
-// LocalizationStatus reports current localization state, freshness age, uncertainty, and diagnostic reason.
-// Call destroy() idempotently under -gc none.
-pub struct LocalizationStatus {
-mut:
+struct LocalizationStatusState {
 	state_val   LocalizationState
 	map_f       spatial.FrameId
 	base_f      spatial.FrameId
@@ -206,63 +303,103 @@ mut:
 	pose_val    spatial.Pose
 	pos_std_val f64
 	ang_std_val f64
-	reason_val  string
-	initialized bool
+mut:
+	reason_val string
+}
+
+// LocalizationStatus reports current localization state, freshness age, uncertainty, and diagnostic reason.
+// Call destroy() idempotently under -gc none.
+pub struct LocalizationStatus {
+mut:
+	state &LocalizationStatusState = unsafe { nil }
 }
 
 // is_valid reports whether s is initialized and not destroyed.
 pub fn (s &LocalizationStatus) is_valid() bool {
-	return s.initialized
+	return s.state != unsafe { nil }
 }
 
 // state returns s's LocalizationState.
 pub fn (s &LocalizationStatus) state() LocalizationState {
-	return s.state_val
+	if s.state == unsafe { nil } {
+		return .unset
+	}
+	return s.state.state_val
 }
 
 // observed_at returns s's SampleTime.
 pub fn (s &LocalizationStatus) observed_at() provenance.SampleTime {
-	return s.obs_at
+	if s.state == unsafe { nil } {
+		return provenance.SampleTime{}
+	}
+	return s.state.obs_at
 }
 
 // age returns the observed staleness duration at evaluation time.
 pub fn (s &LocalizationStatus) age() time.Duration {
-	return s.age_val
+	if s.state == unsafe { nil } {
+		return time.Duration(0)
+	}
+	return s.state.age_val
 }
 
 // quality returns s's Quality.
 pub fn (s &LocalizationStatus) quality() quality.Quality {
-	return s.qual_val
+	if s.state == unsafe { nil } {
+		return quality.Quality{}
+	}
+	return s.state.qual_val
 }
 
 // pose returns the latest spatial.Pose if present, or none.
 pub fn (s &LocalizationStatus) pose() ?spatial.Pose {
-	if !s.initialized || !s.has_pose_v {
+	if s.state == unsafe { nil } || !s.state.has_pose_v {
 		return none
 	}
-	return s.pose_val
+	return s.state.pose_val
 }
 
 // reason returns a borrowed view of s's diagnostic reason.
 pub fn (s &LocalizationStatus) reason() string {
-	return s.reason_val
+	if s.state == unsafe { nil } {
+		return ''
+	}
+	return s.state.reason_val
 }
 
 // clone returns an independent owned copy of s.
 pub fn (s &LocalizationStatus) clone() LocalizationStatus {
-	return LocalizationStatus{}
+	if s.state == unsafe { nil } {
+		return LocalizationStatus{}
+	}
+	return LocalizationStatus{
+		state: &LocalizationStatusState{
+			state_val:   s.state.state_val
+			map_f:       s.state.map_f
+			base_f:      s.state.base_f
+			obs_at:      s.state.obs_at
+			age_val:     s.state.age_val
+			qual_val:    s.state.qual_val
+			has_pose_v:  s.state.has_pose_v
+			pose_val:    s.state.pose_val
+			pos_std_val: s.state.pos_std_val
+			ang_std_val: s.state.ang_std_val
+			reason_val:  if s.state.reason_val != '' { s.state.reason_val.clone() } else { '' }
+		}
+	}
 }
 
 // destroy releases owned strings idempotently under -gc none.
 pub fn (mut s LocalizationStatus) destroy() {
-	if !s.initialized {
+	if s.state == unsafe { nil } {
 		return
 	}
-	s.initialized = false
-	if s.reason_val != '' {
-		unsafe { s.reason_val.free() }
+	mut st := s.state
+	s.state = unsafe { nil }
+	if st.reason_val != '' {
+		unsafe { st.reason_val.free() }
 	}
-	s = LocalizationStatus{}
+	unsafe { free(st) }
 }
 
 // QualityReport summarizes offline trajectory error against ground-truth reference poses.
@@ -361,11 +498,21 @@ mut:
 	state &LocalizerState = unsafe { nil }
 }
 
+fn units_equal_exact(a units.Unit, b units.Unit) bool {
+	return a.dimension().equals(b.dimension()) && math.abs(a.scale() - b.scale()) <= 1e-12
+}
+
 // new_localizer allocates an unobserved Localizer (initial status is .unknown).
 pub fn new_localizer(cfg LocalizationConfig) !Localizer {
 	cfg.validate()!
 	_ = robotics.version
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mut st := &LocalizerState{
+		cfg: cfg
+	}
+	st.mtx.init()
+	return Localizer{
+		state: st
+	}
 }
 
 // is_valid reports whether l is initialized and not destroyed.
@@ -375,36 +522,299 @@ pub fn (l &Localizer) is_valid() bool {
 
 // update_pose records a monotonic PoseEstimate verified against map_ref freshness and frame/unit parity.
 pub fn (mut l Localizer) update_pose(est &PoseEstimate, map_ref &mapping.MapRef, now provenance.SampleTime) ! {
-	_ = est
-	_ = map_ref
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if l.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized localizer')
+	}
+	l.state.mtx.lock()
+	defer {
+		l.state.mtx.unlock()
+	}
+	if est == unsafe { nil } || !est.is_valid() || map_ref == unsafe { nil }
+		|| !map_ref.is_valid() || !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid localizer update inputs')
+	}
+	if !map_ref.frame().equals(l.state.cfg.map_frame) {
+		return errors.new_literal(err_frame_mismatch, .conflict, 'map_ref frame mismatches localizer map_frame')
+	}
+	if !units_equal_exact(map_ref.unit(), l.state.cfg.unit) {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'map_ref unit mismatches localizer unit')
+	}
+	map_fresh := map_ref.is_fresh_at(now) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == mapping.err_clock_domain_mismatch {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'map_ref clock domain mismatch')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'map_ref freshness check failed')
+	}
+	if !map_fresh {
+		return errors.new_literal(err_stale_map, .timeout, 'referenced map is stale')
+	}
+	if p := est.pose() {
+		if !p.frame().equals(l.state.cfg.map_frame) {
+			return errors.new_literal(err_frame_mismatch, .conflict, 'pose frame mismatches localizer map_frame')
+		}
+		if !units_equal_exact(p.unit(), l.state.cfg.unit) {
+			return errors.new_literal(err_unit_mismatch, .conflict, 'pose unit mismatches localizer unit')
+		}
+	}
+	est_t := est.sample_time()
+	if !est_t.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch')
+	}
+	cmp_now := est_t.compare_in_domain(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch')
+	}
+	if cmp_now > 0 {
+		return errors.new_literal(err_future_timestamp, .invalid_input, 'pose estimate timestamp lies in the future')
+	}
+	if l.state.has_est || l.state.lost {
+		if !est_t.same_domain(l.state.last_time) {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch with previous state')
+		}
+		cmp_prev := est_t.compare_in_domain(l.state.last_time) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch with previous state')
+		}
+		if cmp_prev < 0 {
+			return errors.new_literal(err_non_monotonic_time, .conflict, 'non-monotonic pose estimate timestamp')
+		}
+	}
+	cloned := est.clone()
+	if l.state.has_est {
+		l.state.latest.destroy()
+	}
+	l.state.latest = cloned
+	l.state.has_est = true
+	l.state.lost = false
+	l.state.last_time = est_t
 }
 
 // fuse_update fuses multiple pose observations via robotics.fusion and updates the Localizer state (translating errors to 2208xx).
 pub fn (mut l Localizer) fuse_update(fusion_cfg fusion.FusionConfig, samples []fusion.PoseFusionSample, map_ref &mapping.MapRef, source &provenance.Source, model &provenance.ModelRef, now provenance.SampleTime) !PoseEstimate {
+	if l.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized localizer')
+	}
 	fusion_cfg.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid fusion config for localization update')
 	}
-	_ = samples
-	_ = map_ref
-	_ = source
-	_ = model
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if map_ref == unsafe { nil } || !map_ref.is_valid() || source == unsafe { nil }
+		|| !source.is_valid() || model == unsafe { nil } || !model.is_valid() || !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid fuse_update inputs')
+	}
+	mut res := &fusion.PoseFusionResult{}
+	unsafe {
+		*res = fusion.fuse_poses(fusion_cfg, samples, now) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			match code {
+				fusion.err_frame_mismatch {
+					return errors.new_literal(err_frame_mismatch, .conflict, 'pose fusion frame mismatch')
+				}
+				fusion.err_unit_mismatch {
+					return errors.new_literal(err_unit_mismatch, .conflict, 'pose fusion unit mismatch')
+				}
+				fusion.err_clock_domain_mismatch {
+					return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose fusion clock domain mismatch')
+				}
+				fusion.err_future_timestamp {
+					return errors.new_literal(err_future_timestamp, .invalid_input, 'pose fusion future timestamp')
+				}
+				fusion.err_invalid_config {
+					return errors.new_literal(err_invalid_config, .invalid_input, 'invalid pose fusion config')
+				}
+				else {
+					return errors.new_literal(err_invalid_input, .invalid_input, 'pose fusion failed')
+				}
+			}
+		}
+	}
+	defer {
+		res.destroy()
+		unsafe { free(res) }
+	}
+	conf := if res.quality().is_nominal() { 1.0 } else { 0.5 }
+	mut est := &PoseEstimate{}
+	unsafe {
+		*est = new_pose_estimate(res.pose(), source, model, res.observed_at(), res.quality(),
+			res.position_std(), res.angle_std_rad(), conf, map_ref.revision()) or {
+			free(est)
+			return err
+		}
+	}
+	l.update_pose(est, map_ref, now) or {
+		est.destroy()
+		unsafe { free(est) }
+		return err
+	}
+	out := *est
+	unsafe { free(est) }
+	return out
 }
 
 // mark_lost explicitly transitions the Localizer to .lost at timestamp at.
 pub fn (mut l Localizer) mark_lost(at provenance.SampleTime) ! {
-	_ = at
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if l.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized localizer')
+	}
+	l.state.mtx.lock()
+	defer {
+		l.state.mtx.unlock()
+	}
+	if !at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid timestamp for mark_lost')
+	}
+	if l.state.has_est || l.state.lost {
+		if !at.same_domain(l.state.last_time) {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'mark_lost clock domain mismatch')
+		}
+		cmp := at.compare_in_domain(l.state.last_time) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'mark_lost clock domain mismatch')
+		}
+		if cmp < 0 {
+			return errors.new_literal(err_non_monotonic_time, .conflict, 'non-monotonic mark_lost timestamp')
+		}
+	}
+	l.state.lost = true
+	l.state.lost_at = at
+	l.state.last_time = at
 }
 
 // observe evaluates current localization state at now, transitioning expired estimates to .stale.
 pub fn (mut l Localizer) observe(now provenance.SampleTime) !LocalizationStatus {
-	_ = now
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if l.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized localizer')
+	}
+	l.state.mtx.lock()
+	defer {
+		l.state.mtx.unlock()
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
+	}
+	if l.state.lost {
+		if !l.state.lost_at.same_domain(now) {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observe clock domain mismatch')
+		}
+		age := l.state.lost_at.age_at(now) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_future_timestamp, .invalid_input, 'lost timestamp lies in the future')
+		}
+		q := quality.unknown(.no_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to construct unknown quality')
+		}
+		return LocalizationStatus{
+			state: &LocalizationStatusState{
+				state_val:  .lost
+				map_f:      l.state.cfg.map_frame
+				base_f:     l.state.cfg.base_frame
+				obs_at:     l.state.lost_at
+				age_val:    age
+				qual_val:   q
+				reason_val: 'tracking_lost'.clone()
+			}
+		}
+	}
+	if !l.state.has_est {
+		q := quality.unknown(.no_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to construct unknown quality')
+		}
+		return LocalizationStatus{
+			state: &LocalizationStatusState{
+				state_val:  .unknown
+				map_f:      l.state.cfg.map_frame
+				base_f:     l.state.cfg.base_frame
+				obs_at:     now
+				age_val:    time.Duration(0)
+				qual_val:   q
+				reason_val: 'unobserved'.clone()
+			}
+		}
+	}
+	est_t := l.state.latest.sample_time()
+	if !est_t.same_domain(now) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observe clock domain mismatch')
+	}
+	age := est_t.age_at(now) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_future_timestamp, .invalid_input, 'latest pose timestamp lies in the future')
+	}
+	if !l.state.latest.has_pose() {
+		return LocalizationStatus{
+			state: &LocalizationStatusState{
+				state_val:  .unknown
+				map_f:      l.state.cfg.map_frame
+				base_f:     l.state.cfg.base_frame
+				obs_at:     est_t
+				age_val:    age
+				qual_val:   l.state.latest.quality()
+				reason_val: 'absent_pose'.clone()
+			}
+		}
+	}
+	p := l.state.latest.pose() or { spatial.Pose{} }
+	pos_std := l.state.latest.position_std()
+	ang_std := l.state.latest.angle_std_rad()
+	qual := l.state.latest.quality()
+	if i64(age) > i64(l.state.cfg.max_age) {
+		stale_q := qual.mark_stale(.expired) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to mark pose quality stale')
+		}
+		return LocalizationStatus{
+			state: &LocalizationStatusState{
+				state_val:   .stale
+				map_f:       l.state.cfg.map_frame
+				base_f:      l.state.cfg.base_frame
+				obs_at:      est_t
+				age_val:     age
+				qual_val:    stale_q
+				has_pose_v:  true
+				pose_val:    p
+				pos_std_val: pos_std
+				ang_std_val: ang_std
+				reason_val:  'pose_stale'.clone()
+			}
+		}
+	}
+	if pos_std > l.state.cfg.max_position_std || ang_std > l.state.cfg.max_angle_std_rad
+		|| l.state.latest.confidence() < l.state.cfg.min_confidence || !qual.is_nominal() {
+		return LocalizationStatus{
+			state: &LocalizationStatusState{
+				state_val:   .degraded
+				map_f:       l.state.cfg.map_frame
+				base_f:      l.state.cfg.base_frame
+				obs_at:      est_t
+				age_val:     age
+				qual_val:    qual
+				has_pose_v:  true
+				pose_val:    p
+				pos_std_val: pos_std
+				ang_std_val: ang_std
+				reason_val:  'uncertainty_or_quality_degraded'.clone()
+			}
+		}
+	}
+	return LocalizationStatus{
+		state: &LocalizationStatusState{
+			state_val:   .tracking
+			map_f:       l.state.cfg.map_frame
+			base_f:      l.state.cfg.base_frame
+			obs_at:      est_t
+			age_val:     age
+			qual_val:    qual
+			has_pose_v:  true
+			pose_val:    p
+			pos_std_val: pos_std
+			ang_std_val: ang_std
+			reason_val:  'nominal'.clone()
+		}
+	}
 }
 
 // latest_estimate_clone returns an owned clone of the latest PoseEstimate, or none if unobserved.
@@ -447,8 +857,85 @@ pub fn evaluate_trajectory(dataset_id string, estimates []&PoseEstimate, referen
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid trajectory tolerance')
 	}
-	_ = dataset_id
-	_ = estimates
-	_ = references
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if dataset_id == '' || estimates.len == 0 || estimates.len != references.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid trajectory evaluation inputs')
+	}
+	mut ang_moments := stats.new_moments(.reject) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to initialize angular error moments')
+	}
+	mut matched_cnt := 0
+	mut missing_cnt := 0
+	mut sum_sq_dist := 0.0
+	mut ate_max := 0.0
+	mut ang_max := 0.0
+	mut within_tol_cnt := 0
+	for i := 0; i < estimates.len; i++ {
+		est := estimates[i]
+		ref := references[i]
+		if est == unsafe { nil } || !est.is_valid() || !ref.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid estimate or reference pose')
+		}
+		if !est.has_pose() {
+			missing_cnt++
+			continue
+		}
+		p := est.pose() or {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'pose missing despite has_pose')
+		}
+		if !p.frame().equals(ref.frame()) {
+			return errors.new_literal(err_frame_mismatch, .conflict, 'trajectory pose frame mismatch')
+		}
+		if !units_equal_exact(p.unit(), ref.unit()) {
+			return errors.new_literal(err_unit_mismatch, .conflict, 'trajectory pose unit mismatch')
+		}
+		dist_q := p.position().distance(ref.position()) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to compute position distance')
+		}
+		dist := dist_q.value()
+		ang := p.orientation().angular_distance(ref.orientation()) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to compute angular distance')
+		}
+		if !math.is_finite(dist) || !math.is_finite(ang) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite trajectory error')
+		}
+		matched_cnt++
+		sum_sq_dist += dist * dist
+		if dist > ate_max {
+			ate_max = dist
+		}
+		ang_moments.add(ang) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to accumulate angular error')
+		}
+		if ang > ang_max {
+			ang_max = ang
+		}
+		if dist <= tol.position_tol && ang <= tol.angle_tol_rad {
+			within_tol_cnt++
+		}
+	}
+	ate_rmse := if matched_cnt > 0 { math.sqrt(sum_sq_dist / f64(matched_cnt)) } else { 0.0 }
+	ang_mean := if matched_cnt > 0 {
+		ang_moments.mean() or {
+			errors.destroy_error(err)
+			0.0
+		}
+	} else {
+		0.0
+	}
+	return QualityReport{
+		dataset_id_val: dataset_id.clone()
+		sample_cnt:     estimates.len
+		matched_cnt:    matched_cnt
+		missing_cnt:    missing_cnt
+		ate_rmse_val:   ate_rmse
+		ate_max_val:    ate_max
+		ang_mean_val:   ang_mean
+		ang_max_val:    ang_max
+		within_tol_cnt: within_tol_cnt
+		initialized:    true
+	}
 }
