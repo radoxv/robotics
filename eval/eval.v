@@ -73,7 +73,71 @@ pub:
 	max_regression_abs f64
 }
 
-// validate checks non-empty name, non-unset kind/direction, finite thresholds, and exact physical dimension/scale compatibility.
+fn eval_fnv1a_64_str(s string) u64 {
+	mut h := u64(14695981039346656037)
+	for i := 0; i < s.len; i++ {
+		h ^= u64(s[i])
+		h *= u64(1099511628211)
+	}
+	return h
+}
+
+fn eval_index_table_cap(n int) !int {
+	if n < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative index cardinality')
+	}
+	max_items := 1 << 28
+	if n > max_items {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'index cardinality exceeds limit')
+	}
+	mut cap := 4
+	need := u64(n) * 2
+	for u64(cap) < need {
+		cap <<= 1
+	}
+	return cap
+}
+
+// is_valid_metric_domain checks explicit physical bounds for each PhysicalMetricKind:
+// - position_rmse >= 0
+// - orientation_error_rad in [0, pi] on observations, >= 0 on thresholds/baseline
+// - path_completion_ratio in [0, 1]
+// - collision_count integer >= 0 on observations, real >= 0 on thresholds/baseline
+// - energy_joules >= 0
+// - control_latency_ms >= 0
+fn is_valid_metric_domain(kind PhysicalMetricKind, val f64, is_observation bool) bool {
+	if !math.is_finite(val) {
+		return false
+	}
+	return match kind {
+		.position_rmse, .energy_joules, .control_latency_ms {
+			val >= 0.0
+		}
+		.orientation_error_rad {
+			if is_observation {
+				val >= 0.0 && val <= math.pi
+			} else {
+				val >= 0.0
+			}
+		}
+		.path_completion_ratio {
+			val >= 0.0 && val <= 1.0
+		}
+		.collision_count {
+			if is_observation {
+				val >= 0.0 && math.trunc(val) == val
+			} else {
+				val >= 0.0
+			}
+		}
+		.unset {
+			false
+		}
+	}
+}
+
+// validate checks non-empty name, non-unset kind/direction, finite in-domain thresholds,
+// and exact physical dimension/scale compatibility.
 pub fn (m Metric) validate() ! {
 	if m.name == '' || m.kind == .unset || m.direction == .unset || !m.unit.is_valid()
 		|| !math.is_finite(m.pass_threshold) || !math.is_finite(m.baseline_value)
@@ -92,6 +156,10 @@ pub fn (m Metric) validate() ! {
 	if m.unit.is_affine() || !m.unit.dimension().equals(expected_unit.dimension())
 		|| math.abs(m.unit.scale() - expected_unit.scale()) > 1e-12 {
 		return errors.new_literal(err_unit_mismatch, .conflict, 'metric unit dimension, scale, or offset does not match PhysicalMetricKind')
+	}
+	if !is_valid_metric_domain(m.kind, m.pass_threshold, false)
+		|| !is_valid_metric_domain(m.kind, m.baseline_value, false) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'metric threshold or baseline out of physical domain')
 	}
 }
 
@@ -282,11 +350,48 @@ pub fn new_scenario_set(set_id string, version string, entries []ScenarioEntrySp
 	if entries.len > max_scenarios {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'scenario count exceeds max_scenarios')
 	}
+	slot_cap := eval_index_table_cap(entries.len)!
+	mask := u64(slot_cap - 1)
+	mut sid_slots := []int{len: slot_cap, cap: slot_cap}
+	mut ep_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe {
+		sid_slots.flags.set(.noslices)
+		ep_slots.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			sid_slots.free()
+			ep_slots.free()
+		}
+	}
 	for i := 0; i < entries.len; i++ {
 		entries[i].validate()!
-		for j := 0; j < i; j++ {
-			if entries[i].scenario_id == entries[j].scenario_id {
+		sid := entries[i].scenario_id
+		mut spos := int(eval_fnv1a_64_str(sid) & mask)
+		for {
+			cur := sid_slots[spos]
+			if cur == 0 {
+				sid_slots[spos] = i + 1
+				break
+			}
+			if entries[cur - 1].scenario_id == sid {
 				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate scenario_id in scenario set')
+			}
+			spos = int(u64(spos + 1) & mask)
+		}
+		eid := entries[i].episode_id
+		if eid != '' {
+			mut epos := int(eval_fnv1a_64_str(eid) & mask)
+			for {
+				cur := ep_slots[epos]
+				if cur == 0 {
+					ep_slots[epos] = i + 1
+					break
+				}
+				if entries[cur - 1].episode_id == eid {
+					return errors.new_literal(err_duplicate_id, .conflict, 'duplicate episode_id in scenario set')
+				}
+				epos = int(u64(epos + 1) & mask)
 			}
 		}
 	}
@@ -827,7 +932,13 @@ fn build_metric_summary(m Metric, mom stats.Moments) !(MetricSummary, bool, bool
 		errors.destroy_error(err)
 		0.0
 	}
+	if !math.is_finite(mean) || !math.is_finite(mn) || !math.is_finite(mx) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite metric moments')
+	}
 	delta := mean - m.baseline_value
+	if !math.is_finite(delta) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite baseline delta')
+	}
 	passed_thresh := if m.direction == .lower_is_better {
 		mean <= m.pass_threshold
 	} else {
@@ -888,22 +999,6 @@ fn build_metric_summary(m Metric, mom stats.Moments) !(MetricSummary, bool, bool
 	}, verdict == .regressed, false
 }
 
-fn check_episode_in_split(split &dataset.SplitSummary, ac int, ep_id string, required_split aieval.DatasetSplit) !bool {
-	for k := 0; k < ac; k++ {
-		mut a := split.assignment_at(k) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to read split assignment')
-		}
-		if a.episode_id() == ep_id {
-			matched := a.split() == required_split
-			a.destroy()
-			return matched
-		}
-		a.destroy()
-	}
-	return false
-}
-
 // run_evaluation executes scenarios via runner, aggregates dimension-checked physical metrics, and returns EvaluationReport.
 pub fn run_evaluation(ctx &bctx.Context, model_id string, model_version string, model_digest inspect.Digest, scenarios &ScenarioSet, metrics []Metric, runner EvalRunnerRef) !EvaluationReport {
 	_ = robotics.version
@@ -913,12 +1008,27 @@ pub fn run_evaluation(ctx &bctx.Context, model_id string, model_version string, 
 		|| scenarios == unsafe { nil } || !scenarios.is_valid() || metrics.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid run_evaluation inputs')
 	}
+	m_cap := eval_index_table_cap(metrics.len)!
+	m_mask := u64(m_cap - 1)
+	mut m_slots := []int{len: m_cap, cap: m_cap}
+	unsafe { m_slots.flags.set(.noslices) }
+	defer {
+		unsafe { m_slots.free() }
+	}
 	for i := 0; i < metrics.len; i++ {
 		metrics[i].validate()!
-		for j := 0; j < i; j++ {
-			if metrics[i].name == metrics[j].name {
+		mname := metrics[i].name
+		mut mpos := int(eval_fnv1a_64_str(mname) & m_mask)
+		for {
+			cur := m_slots[mpos]
+			if cur == 0 {
+				m_slots[mpos] = i + 1
+				break
+			}
+			if metrics[cur - 1].name == mname {
 				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate metric name')
 			}
+			mpos = int(u64(mpos + 1) & m_mask)
 		}
 	}
 	mut moments := []stats.Moments{cap: metrics.len}
@@ -972,9 +1082,9 @@ pub fn run_evaluation(ctx &bctx.Context, model_id string, model_version string, 
 		for j := 0; j < metrics.len; j++ {
 			if outcome.state.has_values[j] {
 				val := outcome.state.metric_values[j]
-				if !math.is_finite(val) {
+				if !is_valid_metric_domain(metrics[j].kind, val, true) {
 					outcome.destroy()
-					return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite metric value returned by runner')
+					return errors.new_literal(err_invalid_input, .invalid_input, 'metric value outside physical domain or non-finite')
 				}
 				moments[j].add(val) or {
 					outcome.destroy()
@@ -1022,10 +1132,11 @@ pub fn run_evaluation(ctx &bctx.Context, model_id string, model_version string, 
 	}
 }
 
-// run_evaluation_on_split verifies zero group leakage via robotics.dataset, rejects .train split evaluation,
-// verifies every scenario's episode_id belongs strictly to required_split, and delegates to run_evaluation.
+// run_evaluation_on_split verifies context, zero group leakage via robotics.dataset, rejects .train split evaluation,
+// verifies in O(A + S) that every scenario's episode_id belongs strictly to required_split, and delegates to run_evaluation.
 pub fn run_evaluation_on_split(ctx &bctx.Context, model_id string, model_version string, model_digest inspect.Digest, scenarios &ScenarioSet, split &dataset.SplitSummary, required_split aieval.DatasetSplit, metrics []Metric, runner EvalRunnerRef) !EvaluationReport {
 	runner.validate()!
+	check_eval_ctx(ctx)!
 	if required_split == .unset || required_split == .train {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'offline evaluation cannot target .unset or .train split')
 	}
@@ -1036,17 +1147,44 @@ pub fn run_evaluation_on_split(ctx &bctx.Context, model_id string, model_version
 	if scenarios == unsafe { nil } || !scenarios.is_valid() {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid scenario set for split evaluation')
 	}
-	ac := split.assignment_count()
-	for i := 0; i < scenarios.state.entries.len; i++ {
+	n_sc := scenarios.state.entries.len
+	mut ep_ids := []string{cap: n_sc}
+	unsafe { ep_ids.flags.set(.noslices) }
+	defer {
+		// Borrowed views from scenarios.state.entries; free only the slice buffer.
+		unsafe { (&array(&ep_ids)).free() }
+	}
+	for i := 0; i < n_sc; i++ {
 		ep_id := scenarios.state.entries[i].episode_id()
 		if ep_id == '' {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'scenario entry missing episode_id for split evaluation')
 		}
-		ok_split := check_episode_in_split(split, ac, ep_id, required_split)!
-		if !ok_split {
-			return errors.new_literal(err_invalid_input, .invalid_input, 'scenario episode_id not in required dataset split')
+		ep_ids << ep_id
+	}
+	split.verify_episodes_in_split(ep_ids, required_split) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == dataset.err_limit_exceeded {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'split verification cardinality limit exceeded')
 		}
+		if code == dataset.err_data_leakage {
+			return errors.new_literal(err_invalid_input, .conflict, 'duplicate episode_id in split summary')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'scenario episode_id not in required dataset split')
 	}
 	return run_evaluation(ctx, model_id, model_version, model_digest, scenarios, metrics,
 		runner)
+}
+
+// run_evaluation_on_dataset_split binds split cryptographically to ds's current snapshot digest
+// via ds.verify_split_matches(split) before running run_evaluation_on_split.
+pub fn run_evaluation_on_dataset_split(ctx &bctx.Context, mut ds dataset.Dataset, model_id string, model_version string, model_digest inspect.Digest, scenarios &ScenarioSet, split &dataset.SplitSummary, required_split aieval.DatasetSplit, metrics []Metric, runner EvalRunnerRef) !EvaluationReport {
+	runner.validate()!
+	check_eval_ctx(ctx)!
+	ds.verify_split_matches(split) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .conflict, 'split summary does not match dataset snapshot')
+	}
+	return run_evaluation_on_split(ctx, model_id, model_version, model_digest, scenarios,
+		split, required_split, metrics, runner)
 }

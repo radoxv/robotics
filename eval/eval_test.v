@@ -5,6 +5,7 @@ import base.context as bctx
 import base.errors
 import codec.schema
 import inspect
+import kernels.stats
 import kernels.units
 import math
 import observations.provenance
@@ -586,6 +587,413 @@ fn test_run_evaluation_rejects_mismatched_outcome_scenario_id() ! {
 		assert false, 'mismatched outcome.scenario_id must fail'
 	} else {
 		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+}
+
+struct MultiMetricMockRunner {
+mut:
+	idx  int
+	rows [][]f64
+}
+
+fn multi_metric_mock_run(self voidptr, _ctx &bctx.Context, entry &ScenarioEntry, metrics []Metric) !ScenarioOutcome {
+	mut mr := unsafe { &MultiMetricMockRunner(self) }
+	cur := mr.idx
+	mr.idx++
+	mut hv := []bool{len: metrics.len, cap: metrics.len, init: true}
+	mut mv := []f64{len: metrics.len, cap: metrics.len}
+	unsafe {
+		hv.flags.set(.noslices)
+		mv.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			hv.free()
+			mv.free()
+		}
+	}
+	for i := 0; i < metrics.len; i++ {
+		mv[i] = mr.rows[cur][i]
+	}
+	return new_scenario_outcome(entry.scenario_id(), true, '', hv, mv, false, inspect.Digest{})
+}
+
+fn test_physical_metric_domains_delta_finiteness_episode_uniqueness_and_dataset_split_binding() ! {
+	// F5: Test all 6 PhysicalMetricKind domains (valid passes; out-of-domain threshold or observation fails).
+	all_metrics := [
+		Metric{
+			name:               'm_pos'
+			kind:               .position_rmse
+			unit:               units.unit_meter()
+			direction:          .lower_is_better
+			pass_threshold:     0.5
+			baseline_value:     0.5
+			max_regression_abs: 0.1
+		},
+		Metric{
+			name:               'm_ori'
+			kind:               .orientation_error_rad
+			unit:               units.unit_scalar()
+			direction:          .lower_is_better
+			pass_threshold:     0.5
+			baseline_value:     0.5
+			max_regression_abs: 0.1
+		},
+		Metric{
+			name:               'm_path'
+			kind:               .path_completion_ratio
+			unit:               units.unit_scalar()
+			direction:          .higher_is_better
+			pass_threshold:     0.8
+			baseline_value:     0.85
+			max_regression_abs: 0.1
+		},
+		Metric{
+			name:               'm_col'
+			kind:               .collision_count
+			unit:               units.unit_scalar()
+			direction:          .lower_is_better
+			pass_threshold:     0.5 // fractional threshold allowed for mean collision count
+			baseline_value:     0.5
+			max_regression_abs: 0.5
+		},
+		Metric{
+			name:               'm_energy'
+			kind:               .energy_joules
+			unit:               units.unit_joule()
+			direction:          .lower_is_better
+			pass_threshold:     100.0
+			baseline_value:     100.0
+			max_regression_abs: 10.0
+		},
+		Metric{
+			name:               'm_lat'
+			kind:               .control_latency_ms
+			unit:               units.unit_millisecond()
+			direction:          .lower_is_better
+			pass_threshold:     20.0
+			baseline_value:     20.0
+			max_regression_abs: 5.0
+		},
+	]
+	defer {
+		unsafe { all_metrics.free() }
+	}
+	for m in all_metrics {
+		m.validate()!
+	}
+
+	// Negative / out-of-range thresholds rejected by Metric.validate().
+	bad_metrics := [
+		Metric{
+			...all_metrics[0]
+			pass_threshold: -0.1
+		},
+		Metric{
+			...all_metrics[1]
+			baseline_value: -0.01
+		},
+		Metric{
+			...all_metrics[2]
+			pass_threshold: 1.05
+		},
+		Metric{
+			...all_metrics[3]
+			pass_threshold: -1.0
+		},
+		Metric{
+			...all_metrics[4]
+			baseline_value: -5.0
+		},
+		Metric{
+			...all_metrics[5]
+			pass_threshold: -0.5
+		},
+	]
+	defer {
+		unsafe { bad_metrics.free() }
+	}
+	for bm in bad_metrics {
+		if _ := bm.validate() {
+			assert false, 'out-of-domain threshold/baseline must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// A6: Duplicate episode_id across distinct scenario_ids rejected in ScenarioSet.
+	mut dup_ep_specs := [
+		ScenarioEntrySpec{
+			scenario_id:     'sc-a'
+			episode_id:      'ep-same'
+			seed:            1
+			sim_to_real_gap: gap_helper()
+			safety_boundary: .no_safety_claim
+		},
+		ScenarioEntrySpec{
+			scenario_id:     'sc-b'
+			episode_id:      'ep-same'
+			seed:            2
+			sim_to_real_gap: gap_helper()
+			safety_boundary: .no_safety_claim
+		},
+	]
+	defer {
+		unsafe { dup_ep_specs.free() }
+	}
+	mut tags := ['domains']
+	defer {
+		unsafe { (&array(&tags)).free() }
+	}
+	if mut bad_ss := new_scenario_set('dup-ep', '1.0', dup_ep_specs, tags, 4) {
+		bad_ss.destroy()
+		assert false, 'duplicate episode_id must fail'
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		errors.destroy_error(err)
+	}
+
+	// Valid multi-metric run across all 6 PhysicalMetricKinds passes cleanly.
+	mut specs := [
+		ScenarioEntrySpec{
+			scenario_id:     'sc-1'
+			episode_id:      'ep-dom-1'
+			seed:            1
+			sim_to_real_gap: gap_helper()
+			safety_boundary: .no_safety_claim
+		},
+		ScenarioEntrySpec{
+			scenario_id:     'sc-2'
+			episode_id:      'ep-dom-2'
+			seed:            2
+			sim_to_real_gap: gap_helper()
+			safety_boundary: .no_safety_claim
+		},
+	]
+	defer {
+		unsafe { specs.free() }
+	}
+	mut sset := &ScenarioSet{}
+	defer {
+		sset.destroy()
+		unsafe { free(sset) }
+	}
+	sset_v := new_scenario_set('suite-6', '1.0', specs, tags, 4)!
+	unsafe {
+		*sset = sset_v
+	}
+	ctx := bctx.background()
+	d_bytes := [u8(1), 2, 3]
+	defer {
+		unsafe { d_bytes.free() }
+	}
+	m_dig := inspect.sha256_bytes(d_bytes)
+
+	mut r0 := [0.2, 0.3, 0.9, 0.0, 50.0, 10.0]
+	mut r1 := [0.3, 0.4, 0.95, 1.0, 60.0, 12.0]
+	mut ok_rows := [r0, r1]
+	defer {
+		unsafe {
+			r0.free()
+			r1.free()
+			ok_rows.free()
+		}
+	}
+	mut mr_ok := MultiMetricMockRunner{
+		rows: ok_rows
+	}
+	mut rpt_ok := run_evaluation(&ctx, 'm', '1.0', m_dig, sset, all_metrics, EvalRunnerRef{
+		self:   &mr_ok
+		run_fn: multi_metric_mock_run
+	})!
+	defer {
+		rpt_ok.destroy()
+	}
+	assert rpt_ok.overall_verdict() == .passed
+
+	// Out-of-domain observations rejected (negative RMSE, orientation > pi, ratio > 1, fractional collision, negative energy/latency).
+	mut bad_obs_cases := [
+		[-1.0, 0.3, 0.9, 0.0, 50.0, 10.0],
+		[0.2, 3.2, 0.9, 0.0, 50.0, 10.0],
+		[0.2, 0.3, 1.1, 0.0, 50.0, 10.0],
+		[0.2, 0.3, 0.9, 0.5, 50.0, 10.0],
+		[0.2, 0.3, 0.9, 0.0, -1.0, 10.0],
+		[0.2, 0.3, 0.9, 0.0, 50.0, -0.5],
+	]
+	defer {
+		for mut row in bad_obs_cases {
+			unsafe { row.free() }
+		}
+		unsafe { bad_obs_cases.free() }
+	}
+	for cidx := 0; cidx < bad_obs_cases.len; cidx++ {
+		mut br := [bad_obs_cases[cidx], r1]
+		mut mr_b := MultiMetricMockRunner{
+			rows: br
+		}
+		if mut r_bad := run_evaluation(&ctx, 'm', '1.0', m_dig, sset, all_metrics, EvalRunnerRef{
+			self:   &mr_b
+			run_fn: multi_metric_mock_run
+		})
+		{
+			r_bad.destroy()
+			unsafe { br.free() }
+			assert false, 'out-of-domain metric observation must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_input
+			errors.destroy_error(err)
+		}
+		unsafe { br.free() }
+	}
+
+	// A5: Non-finite delta rejected cleanly by build_metric_summary (even with finite mean and baseline).
+	mut mom_big := stats.new_moments(.reject)!
+	mom_big.add(1e308)!
+	mom_big.add(1e308)!
+	m_inf := Metric{
+		name:               'm_inf'
+		kind:               .position_rmse
+		unit:               units.unit_meter()
+		direction:          .lower_is_better
+		pass_threshold:     1e308
+		baseline_value:     -1e308
+		max_regression_abs: 1.0
+	}
+	if mut ms_bad, _, _ := build_metric_summary(m_inf, mom_big) {
+		ms_bad.destroy()
+		assert false, '+Inf delta must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// A4: run_evaluation_on_dataset_split rejects a SplitSummary from a different/stale Dataset.
+	f := robotics.new_frame_id('cam')!
+	t0 := provenance.from_device_clock(7, 1000)!
+	mut sm1 := &dataset.EpisodeSample{}
+	defer {
+		sm1.destroy()
+		unsafe { free(sm1) }
+	}
+	sm1_v := dataset.new_missing_sample(f, t0, .comm_loss)!
+	unsafe {
+		*sm1 = sm1_v
+	}
+	mut s_arr := [sm1]
+	defer {
+		unsafe { s_arr.free() }
+	}
+	mut ep1 := &dataset.Episode{}
+	defer {
+		ep1.destroy()
+		unsafe { free(ep1) }
+	}
+	ep1_v := dataset.new_episode(dataset.EpisodeSpec{
+		episode_id: 'ep-dom-1'
+		group_id:   'g-1'
+		frame:      f
+	}, s_arr, 4)!
+	unsafe {
+		*ep1 = ep1_v
+	}
+	mut ep2 := &dataset.Episode{}
+	defer {
+		ep2.destroy()
+		unsafe { free(ep2) }
+	}
+	ep2_v := dataset.new_episode(dataset.EpisodeSpec{
+		episode_id: 'ep-dom-2'
+		group_id:   'g-2'
+		frame:      f
+	}, s_arr, 4)!
+	unsafe {
+		*ep2 = ep2_v
+	}
+	mut man := &dataset.DatasetManifest{}
+	defer {
+		man.destroy()
+		unsafe { free(man) }
+	}
+	man_v := dataset.new_dataset_manifest(dataset.DatasetManifestSpec{
+		dataset_id:        'ds-a4'
+		version:           '1.0'
+		license_spdx:      'MIT'
+		canonical_path:    '/ds-a4'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		provenance_issuer: 'ci'
+		provenance_digest: m_dig
+		classification:    .internal
+		export_clearance:  .internal_only
+		consent_verified:  true
+		redacted:          true
+	})!
+	unsafe {
+		*man = man_v
+	}
+	mut ds1 := dataset.new_dataset(dataset.DatasetConfig{
+		max_episodes:            4
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         7
+	}, man)!
+	defer {
+		ds1.destroy()
+	}
+	ds1.add_episode(ep1)!
+	ds1.add_episode(ep2)!
+	mut sp1 := ds1.assign_splits(dataset.SplitRule{
+		strategy:       .deterministic_group_hash
+		seed:           1
+		train_bps:      0
+		validation_bps: 0
+		test_bps:       10000
+	})!
+	defer {
+		sp1.destroy()
+	}
+	mut mr_ds := MultiMetricMockRunner{
+		rows: ok_rows
+	}
+	mut r_ds_ok := run_evaluation_on_dataset_split(&ctx, mut ds1, 'm', '1.0', m_dig,
+		sset, &sp1, .test, all_metrics, EvalRunnerRef{
+			self:   &mr_ds
+			run_fn: multi_metric_mock_run
+		})!
+	r_ds_ok.destroy()
+
+	// Mutate ds1 (add a 3rd episode): sp1 is now stale and must fail closed.
+	mut ep3 := &dataset.Episode{}
+	defer {
+		ep3.destroy()
+		unsafe { free(ep3) }
+	}
+	ep3_v := dataset.new_episode(dataset.EpisodeSpec{
+		episode_id: 'ep-dom-3'
+		group_id:   'g-3'
+		frame:      f
+	}, s_arr, 4)!
+	unsafe {
+		*ep3 = ep3_v
+	}
+	ds1.add_episode(ep3)!
+	mut mr_stale := MultiMetricMockRunner{
+		rows: ok_rows
+	}
+	if mut r_stale := run_evaluation_on_dataset_split(&ctx, mut ds1, 'm', '1.0', m_dig,
+		sset, &sp1, .test, all_metrics, EvalRunnerRef{
+			self:   &mr_stale
+			run_fn: multi_metric_mock_run
+		})
+	{
+		r_stale.destroy()
+		assert false, 'stale SplitSummary must fail run_evaluation_on_dataset_split'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		assert errors.category_of(err) == .conflict
 		errors.destroy_error(err)
 	}
 }

@@ -154,7 +154,7 @@ pub fn (a MessageAdapterRef) validate() ! {
 	}
 }
 
-const ros_magic = [u8(`R`), `O`, `S`, `2`]!
+const ros_magic = [u8(`R`), `O`, `S`, `3`]!
 
 fn ros_codec_limits(max_bytes int) codec.Limits {
 	lim := if max_bytes < 64 { u64(64) } else { u64(max_bytes) }
@@ -167,13 +167,17 @@ fn ros_codec_limits(max_bytes int) codec.Limits {
 }
 
 struct RosDecodedTime {
-	domain    provenance.ClockDomain
-	domain_id u64
-	has_mono  bool
-	mono_ns   u64
-	has_wall  bool
-	wall_sec  i64
-	wall_nsec i32
+	domain        provenance.ClockDomain
+	domain_id     u64
+	has_mono      bool
+	mono_ns       u64
+	has_wall      bool
+	wall_sec      i64
+	wall_nsec     i32
+	wall_off_min  i32
+	wall_off_kind clock.OffsetKind
+	wall_frac_dig u8
+	wall_source   clock.TimeSource
 }
 
 struct RosDecodedRaw {
@@ -214,10 +218,18 @@ fn write_ros_sample_time(mut w codec.Writer, st provenance.SampleTime) ! {
 		w.write_u8(u8(1))!
 		w.write_i64(wt.unix_seconds())!
 		w.write_i32(i32(wt.nanoseconds()))!
+		w.write_i32(i32(wt.offset_minutes()))!
+		w.write_u8(u8(wt.offset_kind()))!
+		w.write_u8(wt.frac_digits())!
+		w.write_u8(u8(wt.source()))!
 	} else {
 		w.write_u8(u8(0))!
 		w.write_i64(i64(0))!
 		w.write_i32(i32(0))!
+		w.write_i32(i32(0))!
+		w.write_u8(u8(0))!
+		w.write_u8(u8(0))!
+		w.write_u8(u8(0))!
 	}
 }
 
@@ -229,6 +241,16 @@ fn read_ros_sample_time(mut r codec.Reader) !RosDecodedTime {
 	has_wall_u8 := r.read_u8()!
 	wall_sec := r.read_i64()!
 	wall_nsec := r.read_i32()!
+	wall_off_min := r.read_i32()!
+	wall_ok_u8 := r.read_u8()!
+	wall_fdig := r.read_u8()!
+	wall_src_u8 := r.read_u8()!
+	if has_mono_u8 > u8(1) || has_wall_u8 > u8(1) {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'invalid presence flag in ros sample time')
+	}
+	if has_mono_u8 == u8(0) && mono_ns != 0 {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'non-zero absent monotonic ticks in ros payload')
+	}
 	dom := match dom_u8 {
 		1 { provenance.ClockDomain.monotonic_local }
 		2 { provenance.ClockDomain.monotonic_manual }
@@ -238,14 +260,41 @@ fn read_ros_sample_time(mut r codec.Reader) !RosDecodedTime {
 			return errors.new_literal(err_adapter_failed, .unavailable, 'invalid clock domain in ros payload')
 		}
 	}
+	mut okind := clock.OffsetKind.utc_z
+	mut tsrc := clock.TimeSource.unset
+	if has_wall_u8 == u8(1) {
+		okind = match wall_ok_u8 {
+			0 { clock.OffsetKind.utc_z }
+			1 { clock.OffsetKind.fixed_offset }
+			2 { clock.OffsetKind.unknown_local }
+			else {
+				return errors.new_literal(err_adapter_failed, .unavailable, 'invalid wall offset_kind in ros payload')
+			}
+		}
+		tsrc = match wall_src_u8 {
+			1 { clock.TimeSource.system_utc }
+			2 { clock.TimeSource.system_local }
+			3 { clock.TimeSource.manual }
+			else {
+				return errors.new_literal(err_adapter_failed, .unavailable, 'invalid wall time source in ros payload')
+			}
+		}
+	} else if wall_sec != 0 || wall_nsec != 0 || wall_off_min != 0 || wall_ok_u8 != 0
+		|| wall_fdig != 0 || wall_src_u8 != 0 {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'non-zero absent wall fields in ros payload')
+	}
 	return RosDecodedTime{
-		domain:    dom
-		domain_id: dom_id
-		has_mono:  has_mono_u8 != 0
-		mono_ns:   mono_ns
-		has_wall:  has_wall_u8 != 0
-		wall_sec:  wall_sec
-		wall_nsec: wall_nsec
+		domain:        dom
+		domain_id:     dom_id
+		has_mono:      has_mono_u8 != 0
+		mono_ns:       mono_ns
+		has_wall:      has_wall_u8 != 0
+		wall_sec:      wall_sec
+		wall_nsec:     wall_nsec
+		wall_off_min:  wall_off_min
+		wall_off_kind: okind
+		wall_frac_dig: wall_fdig
+		wall_source:   tsrc
 	}
 }
 
@@ -348,6 +397,27 @@ fn ros_decode_raw(payload []u8) !RosDecodedRaw {
 	}
 }
 
+fn ros_checked_add(a int, b int) !int {
+	if a < 0 || b < 0 || a > max_int - b {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ros frame size overflow')
+	}
+	return a + b
+}
+
+fn ros_uvarint_size(v u64) int {
+	mut n := 1
+	mut x := v
+	for x >= 0x80 {
+		x >>= 7
+		n++
+	}
+	return n
+}
+
+fn ros_lp_str_size(s string) !int {
+	return ros_checked_add(ros_uvarint_size(u64(s.len)), s.len)
+}
+
 fn write_str_lp(mut w codec.Writer, s string) ! {
 	w.write_uvarint(u64(s.len))!
 	for i := 0; i < s.len; i++ {
@@ -367,7 +437,12 @@ fn canonical_encode_into(self voidptr, frame &robotics.SensorFrame, distro RosDi
 	src_id := frame.source_view().id
 	sid := frame.sensor_id()
 	payload := frame.payload_view()
-	needed := 4 + (4 + sid.len) + (4 + frame_str.len) + (4 + src_id.len) + 62 + 8 + 6 + 8 + 16 + 4 + payload.len
+	mut needed := ros_checked_add(4, ros_lp_str_size(sid)!)!
+	needed = ros_checked_add(needed, ros_lp_str_size(frame_str)!)!
+	needed = ros_checked_add(needed, ros_lp_str_size(src_id)!)!
+	// obs(38) + recv(38) + seq(8) + quality(6) + dim(8) + scale/offset(16) + plen(4) = 118
+	needed = ros_checked_add(needed, 118)!
+	needed = ros_checked_add(needed, payload.len)!
 	if dst.len < needed {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ros scratch buffer too small')
 	}
@@ -416,11 +491,11 @@ fn canonical_encode_into(self voidptr, frame &robotics.SensorFrame, distro RosDi
 
 fn reconstruct_ros_sample_time(raw RosDecodedTime) !(provenance.SampleTime, bool) {
 	if raw.domain == .wall_utc {
-		if !raw.has_wall {
-			return errors.new_literal(err_adapter_failed, .unavailable, 'wall_utc missing wall timestamp in ros payload')
+		if !raw.has_wall || raw.has_mono || raw.domain_id != 0 {
+			return errors.new_literal(err_adapter_failed, .unavailable, 'wall_utc missing wall timestamp or invalid metadata in ros payload')
 		}
-		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z, 9,
-			.system_utc) or {
+		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+			raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_adapter_failed, .unavailable, 'invalid wall_utc timestamp in ros payload')
 		}
@@ -431,9 +506,12 @@ fn reconstruct_ros_sample_time(raw RosDecodedTime) !(provenance.SampleTime, bool
 		return st, false
 	}
 	if raw.domain == .external_device {
+		if !raw.has_mono || raw.domain_id == 0 {
+			return errors.new_literal(err_adapter_failed, .unavailable, 'invalid external_device sample time metadata in ros payload')
+		}
 		if raw.has_wall {
-			wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z,
-				9, .manual) or {
+			wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+				raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 				errors.destroy_error(err)
 				return errors.new_literal(err_adapter_failed, .unavailable, 'invalid external_device wall timestamp in ros payload')
 			}
@@ -450,10 +528,26 @@ fn reconstruct_ros_sample_time(raw RosDecodedTime) !(provenance.SampleTime, bool
 		}
 		return st, false
 	}
-	dom_id := if raw.domain_id != 0 { raw.domain_id } else { u64(1) }
+	if !raw.has_mono {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'monotonic sample time missing monotonic ticks in ros payload')
+	}
+	if raw.domain == .monotonic_local && raw.domain_id != 0 {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'invalid monotonic_local domain_id in ros payload')
+	}
+	if raw.domain == .monotonic_manual
+		&& (raw.domain_id == 0 || (raw.domain_id & (u64(3) << 62)) != 0) {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'invalid monotonic_manual domain_id in ros payload')
+	}
+	// Align lossy monotonic remapping with robotics.replay reserved top-2-bit namespace
+	// (1<<62 for monotonic_local; (1<<63)|domain_id for monotonic_manual).
+	dom_id := if raw.domain == .monotonic_local {
+		u64(1) << 62
+	} else {
+		(u64(1) << 63) | raw.domain_id
+	}
 	if raw.has_wall {
-		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), 0, .utc_z, 9,
-			.manual) or {
+		wall_ts := clock.new_timestamp(raw.wall_sec, int(raw.wall_nsec), int(raw.wall_off_min),
+			raw.wall_off_kind, raw.wall_frac_dig, raw.wall_source) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_adapter_failed, .unavailable, 'invalid monotonic wall timestamp in ros payload')
 		}
@@ -485,6 +579,9 @@ fn canonical_decode(self voidptr, payload []u8, distro RosDistro, max_payload_by
 	}
 	if raw.payload_len > max_payload_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded payload exceeds max_payload_bytes')
+	}
+	if raw.obs.domain != raw.recv.domain || raw.obs.domain_id != raw.recv.domain_id {
+		return errors.new_literal(err_adapter_failed, .unavailable, 'observed_at and received_at clock domain mismatch in ros payload')
 	}
 	frame_id := spatial.new_frame_id(raw.frame_name) or {
 		errors.destroy_error(err)

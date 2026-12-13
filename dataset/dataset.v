@@ -102,9 +102,10 @@ pub fn new_present_sample(frame &robotics.SensorFrame) !EpisodeSample {
 }
 
 // new_missing_sample constructs an explicitly absent sample preserving expected timestamp, frame, and quality.Reason.
+// Rejects .unset and .ok fail-closed (missing samples must carry an explicit non-ok quality.Reason).
 pub fn new_missing_sample(frame spatial.FrameId, expected_at provenance.SampleTime, reason quality.Reason) !EpisodeSample {
-	if !frame.is_valid() || !expected_at.is_valid() {
-		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid frame or expected_at for missing sample')
+	if !frame.is_valid() || !expected_at.is_valid() || reason == .unset || reason == .ok {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid frame, expected_at, or reason for missing sample')
 	}
 	return EpisodeSample{
 		missing_val:   true
@@ -236,12 +237,115 @@ fn append_split_assignment(mut dst []SplitAssignment, ep &Episode, sp aieval.Dat
 	}
 }
 
-fn compute_episode_digest(spec EpisodeSpec, samples []EpisodeSample) inspect.Digest {
+fn checked_add_int(a int, b int) !int {
+	if a < 0 || b < 0 || a > max_int - b {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'dataset buffer capacity overflow')
+	}
+	return a + b
+}
+
+fn uvarint_size(v u64) int {
+	mut n := 1
+	mut x := v
+	for x >= 0x80 {
+		x >>= 7
+		n++
+	}
+	return n
+}
+
+fn lp_str_size(s string) !int {
+	return checked_add_int(uvarint_size(u64(s.len)), s.len)
+}
+
+fn fnv1a_64_str(s string) u64 {
+	mut h := u64(14695981039346656037)
+	for i := 0; i < s.len; i++ {
+		h ^= u64(s[i])
+		h *= u64(1099511628211)
+	}
+	return h
+}
+
+fn index_table_cap(n int) !int {
+	if n < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative index cardinality')
+	}
+	max_items := 1 << 28
+	if n > max_items {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'index cardinality exceeds limit')
+	}
+	mut cap := 4
+	need := u64(n) * 2
+	for u64(cap) < need {
+		cap <<= 1
+	}
+	return cap
+}
+
+fn sample_time_digest_size(ts provenance.SampleTime) int {
+	// domain(1) + domain_id(8) + has_mono(1) + mono(8) + has_wall(1) + wall_fields(19 if present)
+	if _ := ts.wall() {
+		return 38
+	}
+	return 19
+}
+
+fn write_sample_time_digest(mut w codec.Writer, ts provenance.SampleTime) ! {
+	w.write_u8(u8(ts.domain()))!
+	w.write_u64_le(ts.domain_id())!
+	if m := ts.monotonic_ns() {
+		w.write_u8(u8(1))!
+		w.write_u64_le(m)!
+	} else {
+		w.write_u8(u8(0))!
+		w.write_u64_le(u64(0))!
+	}
+	if wt := ts.wall() {
+		w.write_u8(u8(1))!
+		w.write_i64(wt.unix_seconds())!
+		w.write_i32(i32(wt.nanoseconds()))!
+		w.write_i32(i32(wt.offset_minutes()))!
+		w.write_u8(u8(wt.offset_kind()))!
+		w.write_u8(wt.frac_digits())!
+		w.write_u8(u8(wt.source()))!
+	} else {
+		w.write_u8(u8(0))!
+	}
+}
+
+fn canonical_f64_zero(v f64) f64 {
+	return if v == 0.0 { 0.0 } else { v }
+}
+
+const episode_digest_v2_tag = 'robotics.dataset.episode.v2'
+
+fn compute_episode_digest(spec EpisodeSpec, samples []EpisodeSample) !inspect.Digest {
 	f_str := spec.frame.name()
 	defer {
 		unsafe { f_str.free() }
 	}
-	cap_bytes := 64 + spec.episode_id.len + spec.group_id.len + f_str.len + samples.len * 64
+	mut cap_bytes := episode_digest_v2_tag.len
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.episode_id)!)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.group_id)!)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(f_str)!)!
+	cap_bytes = checked_add_int(cap_bytes, 8)!
+	for i := 0; i < samples.len; i++ {
+		sp := &samples[i]
+		ts := sp.timestamp()
+		cap_bytes = checked_add_int(cap_bytes, sample_time_digest_size(ts))!
+		if sp.missing_val {
+			cap_bytes = checked_add_int(cap_bytes, 2)!
+		} else {
+			sf := &sp.sensor_frame
+			cap_bytes = checked_add_int(cap_bytes, 1)!
+			cap_bytes = checked_add_int(cap_bytes, lp_str_size(sf.sensor_id())!)!
+			cap_bytes = checked_add_int(cap_bytes, lp_str_size(sf.source_view().id)!)!
+			// sequence(8) + quality(6) + unit dim(8) + scale(8) + offset(8) + payload_digest(32) = 70
+			cap_bytes = checked_add_int(cap_bytes, 70)!
+			cap_bytes = checked_add_int(cap_bytes, sample_time_digest_size(sf.received_at()))!
+		}
+	}
 	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
@@ -249,32 +353,129 @@ fn compute_episode_digest(spec EpisodeSpec, samples []EpisodeSample) inspect.Dig
 	}
 	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
 		errors.destroy_error(err)
-		return inspect.sha256_bytes([]u8{})
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to initialize episode digest writer')
 	}
-	write_str_lp(mut w, spec.episode_id) or {}
-	write_str_lp(mut w, spec.group_id) or {}
-	write_str_lp(mut w, f_str) or {}
-	w.write_u64_le(u64(samples.len)) or {}
+	for i := 0; i < episode_digest_v2_tag.len; i++ {
+		w.write_u8(episode_digest_v2_tag[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode episode digest tag')
+		}
+	}
+	write_str_lp(mut w, spec.episode_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode episode_id for digest')
+	}
+	write_str_lp(mut w, spec.group_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode group_id for digest')
+	}
+	write_str_lp(mut w, f_str) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode frame for digest')
+	}
+	w.write_u64_le(u64(samples.len)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode sample count for digest')
+	}
 	for i := 0; i < samples.len; i++ {
 		sp := &samples[i]
 		ts := sp.timestamp()
-		w.write_u8(u8(ts.domain())) or {}
-		w.write_u64_le(ts.domain_id()) or {}
-		if m := ts.monotonic_ns() {
-			w.write_u8(1) or {}
-			w.write_u64_le(m) or {}
-		} else {
-			w.write_u8(0) or {}
-			w.write_u64_le(0) or {}
+		write_sample_time_digest(mut w, ts) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode sample timestamp for digest')
 		}
 		if sp.missing_val {
-			w.write_u8(1) or {}
-			w.write_u8(u8(sp.reason_val)) or {}
+			w.write_u8(u8(1)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode missing flag')
+			}
+			w.write_u8(u8(sp.reason_val)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode missing reason')
+			}
 		} else {
-			w.write_u8(0) or {}
-			dig := sp.sensor_frame.payload_digest().bytes()
+			sf := &sp.sensor_frame
+			w.write_u8(u8(0)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode present flag')
+			}
+			write_str_lp(mut w, sf.sensor_id()) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode sensor_id for digest')
+			}
+			write_str_lp(mut w, sf.source_view().id) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode source_id for digest')
+			}
+			w.write_u64_le(sf.sequence()) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode sequence for digest')
+			}
+			q := sf.quality()
+			w.write_u8(u8(q.status())) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode quality status for digest')
+			}
+			w.write_u8(u8(q.reason())) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode quality reason for digest')
+			}
+			w.write_u32_le(q.flags()) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode quality flags for digest')
+			}
+			u := sf.unit()
+			dim := u.dimension()
+			w.write_u8(u8(dim.length)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.mass)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.time)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.current)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.temperature)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.amount)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.luminous)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_u8(u8(dim.information)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit dim')
+			}
+			w.write_f64(canonical_f64_zero(u.scale())) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit scale')
+			}
+			w.write_f64(canonical_f64_zero(u.offset())) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode unit offset')
+			}
+			write_sample_time_digest(mut w, sf.received_at()) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode received_at for digest')
+			}
+			dig := sf.payload_digest().bytes()
 			for j := 0; j < 32; j++ {
-				w.write_u8(dig[j]) or {}
+				w.write_u8(dig[j]) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode payload digest')
+				}
 			}
 		}
 	}
@@ -344,7 +545,7 @@ pub fn new_episode(spec EpisodeSpec, samples []&EpisodeSample, max_samples int) 
 		}
 		cloned << clone_sample_ptr(sp)
 	}
-	dig := compute_episode_digest(spec, cloned)
+	dig := compute_episode_digest(spec, cloned)!
 	ok = true
 	return Episode{
 		ep_id_val:    spec.episode_id.clone()
@@ -511,9 +712,14 @@ fn dataset_codec_limits(max_bytes int) codec.Limits {
 	}
 }
 
-fn compute_manifest_digest(spec DatasetManifestSpec) inspect.Digest {
-	cap_bytes := 128 + spec.dataset_id.len + spec.version.len + spec.license_spdx.len +
-		spec.canonical_path.len + spec.provenance_issuer.len
+fn compute_manifest_digest(spec DatasetManifestSpec) !inspect.Digest {
+	mut cap_bytes := lp_str_size(spec.dataset_id)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.version)!)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.license_spdx)!)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.canonical_path)!)!
+	cap_bytes = checked_add_int(cap_bytes, 12)!
+	cap_bytes = checked_add_int(cap_bytes, lp_str_size(spec.provenance_issuer)!)!
+	cap_bytes = checked_add_int(cap_bytes, 36)!
 	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
@@ -521,24 +727,63 @@ fn compute_manifest_digest(spec DatasetManifestSpec) inspect.Digest {
 	}
 	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
 		errors.destroy_error(err)
-		return inspect.sha256_bytes([]u8{})
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to initialize manifest digest writer')
 	}
-	write_str_lp(mut w, spec.dataset_id) or {}
-	write_str_lp(mut w, spec.version) or {}
-	write_str_lp(mut w, spec.license_spdx) or {}
-	write_str_lp(mut w, spec.canonical_path) or {}
-	w.write_u32_le(spec.schema_version.major) or {}
-	w.write_u32_le(spec.schema_version.minor) or {}
-	w.write_u32_le(spec.schema_version.patch) or {}
-	write_str_lp(mut w, spec.provenance_issuer) or {}
+	write_str_lp(mut w, spec.dataset_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode manifest dataset_id')
+	}
+	write_str_lp(mut w, spec.version) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode manifest version')
+	}
+	write_str_lp(mut w, spec.license_spdx) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode manifest license')
+	}
+	write_str_lp(mut w, spec.canonical_path) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode manifest path')
+	}
+	w.write_u32_le(spec.schema_version.major) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode schema major')
+	}
+	w.write_u32_le(spec.schema_version.minor) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode schema minor')
+	}
+	w.write_u32_le(spec.schema_version.patch) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode schema patch')
+	}
+	write_str_lp(mut w, spec.provenance_issuer) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode provenance issuer')
+	}
 	pdig := spec.provenance_digest.bytes()
 	for i := 0; i < 32; i++ {
-		w.write_u8(pdig[i]) or {}
+		w.write_u8(pdig[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode provenance digest')
+		}
 	}
-	w.write_u8(u8(spec.classification)) or {}
-	w.write_u8(u8(spec.export_clearance)) or {}
-	w.write_u8(if spec.consent_verified { u8(1) } else { u8(0) }) or {}
-	w.write_u8(if spec.redacted { u8(1) } else { u8(0) }) or {}
+	w.write_u8(u8(spec.classification)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode classification')
+	}
+	w.write_u8(u8(spec.export_clearance)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode export clearance')
+	}
+	w.write_u8(if spec.consent_verified { u8(1) } else { u8(0) }) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode consent flag')
+	}
+	w.write_u8(if spec.redacted { u8(1) } else { u8(0) }) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode redacted flag')
+	}
 	written := w.written_len()
 	return inspect.sha256_bytes(unsafe { buf[..written] })
 }
@@ -573,7 +818,7 @@ fn fixed32_equal(a [32]u8, b [32]u8) bool {
 // new_dataset_manifest validates spec and computes its deterministic SHA-256 manifest digest.
 pub fn new_dataset_manifest(spec DatasetManifestSpec) !DatasetManifest {
 	spec.validate()!
-	dig := compute_manifest_digest(spec)
+	dig := compute_manifest_digest(spec)!
 	return DatasetManifest{
 		id_val:        spec.dataset_id.clone()
 		ver_val:       spec.version.clone()
@@ -723,8 +968,12 @@ pub fn (m &DatasetManifest) encode_into(mut dst []u8) !int {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset manifest')
 	}
-	needed := 4 + (4 + m.id_val.len) + (4 + m.ver_val.len) + (4 + m.license_val.len) +
-		(4 + m.path_val.len) + (4 + m.issuer_val.len) + 12 + 32 + 4 + 32
+	mut needed := checked_add_int(4, lp_str_size(m.id_val)!)!
+	needed = checked_add_int(needed, lp_str_size(m.ver_val)!)!
+	needed = checked_add_int(needed, lp_str_size(m.license_val)!)!
+	needed = checked_add_int(needed, lp_str_size(m.path_val)!)!
+	needed = checked_add_int(needed, lp_str_size(m.issuer_val)!)!
+	needed = checked_add_int(needed, 12 + 32 + 4 + 32)!
 	if dst.len < needed {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for dataset manifest')
 	}
@@ -802,7 +1051,7 @@ pub fn decode_manifest(src []u8, max_bytes int) !DatasetManifest {
 		redacted:          raw.redacted
 	}
 	spec.validate()!
-	calc_dig := compute_manifest_digest(spec)
+	calc_dig := compute_manifest_digest(spec)!
 	if !fixed32_equal(calc_dig.bytes(), raw.manifest_digest) {
 		return errors.new_literal(err_corrupt_manifest, .corrupt, 'manifest digest mismatch')
 	}
@@ -922,22 +1171,83 @@ pub fn (mut a SplitAssignment) destroy() {
 	a = SplitAssignment{}
 }
 
-// SplitSummary holds reproducible group-leakage-free split counts, rule digest, and per-episode assignments.
+// SplitSummary holds reproducible group-leakage-free split counts, rule digest,
+// dataset snapshot digest binding, and per-episode assignments.
 // Call destroy() idempotently under -gc none.
 pub struct SplitSummary {
 mut:
-	train_cnt     int
-	val_cnt       int
-	test_cnt      int
-	leakage_val   bool
-	rule_digest_v inspect.Digest
-	initialized   bool
-	assignments   []SplitAssignment
+	train_cnt        int
+	val_cnt          int
+	test_cnt         int
+	leakage_val      bool
+	rule_digest_v    inspect.Digest
+	dataset_digest_v inspect.Digest
+	initialized      bool
+	assignments      []SplitAssignment
 }
 
 // is_valid reports whether s is initialized and not destroyed.
 pub fn (s &SplitSummary) is_valid() bool {
 	return s.initialized
+}
+
+// dataset_digest returns the deterministic SHA-256 snapshot digest binding s to the source Dataset.
+pub fn (s &SplitSummary) dataset_digest() inspect.Digest {
+	return s.dataset_digest_v
+}
+
+// verify_episodes_in_split verifies in O(A + S) that every episode_id in episode_ids is assigned
+// strictly to required_split without cloning SplitAssignments.
+pub fn (s &SplitSummary) verify_episodes_in_split(episode_ids []string, required_split aieval.DatasetSplit) ! {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized split summary')
+	}
+	if required_split == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid required_split')
+	}
+	slot_cap := index_table_cap(s.assignments.len)!
+	mask := u64(slot_cap - 1)
+	mut ep_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe { ep_slots.flags.set(.noslices) }
+	defer {
+		unsafe { ep_slots.free() }
+	}
+	for i := 0; i < s.assignments.len; i++ {
+		eid := s.assignments[i].ep_id_val
+		mut pos := int(fnv1a_64_str(eid) & mask)
+		for {
+			cur := ep_slots[pos]
+			if cur == 0 {
+				ep_slots[pos] = i + 1
+				break
+			}
+			if s.assignments[cur - 1].ep_id_val == eid {
+				return errors.new_literal(err_data_leakage, .conflict, 'duplicate episode_id in split summary')
+			}
+			pos = int(u64(pos + 1) & mask)
+		}
+	}
+	for eid in episode_ids {
+		if eid == '' {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'empty episode_id for split verification')
+		}
+		mut pos := int(fnv1a_64_str(eid) & mask)
+		mut matched := false
+		for {
+			cur := ep_slots[pos]
+			if cur == 0 {
+				break
+			}
+			if s.assignments[cur - 1].ep_id_val == eid {
+				matched = s.assignments[cur - 1].split_val == required_split
+				break
+			}
+			pos = int(u64(pos + 1) & mask)
+		}
+		if !matched {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'episode_id not in required dataset split')
+		}
+	}
 }
 
 // train_count returns the number of episodes assigned to .train.
@@ -1031,6 +1341,7 @@ mut:
 	mtx      sync.Mutex
 	manifest DatasetManifest
 	episodes []Episode
+	ep_index []int
 }
 
 // Dataset is a mutex-guarded collection of provenance-verified sensory Episodes.
@@ -1047,8 +1358,8 @@ mut:
 	split    aieval.DatasetSplit
 }
 
-fn split_by_group_hash(seed u64, group_id string, rule SplitRule) aieval.DatasetSplit {
-	cap_bytes := 16 + group_id.len
+fn split_by_group_hash(seed u64, group_id string, rule SplitRule) !aieval.DatasetSplit {
+	cap_bytes := checked_add_int(8, lp_str_size(group_id)!)!
 	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
@@ -1056,10 +1367,16 @@ fn split_by_group_hash(seed u64, group_id string, rule SplitRule) aieval.Dataset
 	}
 	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
 		errors.destroy_error(err)
-		return .test
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to initialize group hash writer')
 	}
-	w.write_u64_le(seed) or {}
-	write_str_lp(mut w, group_id) or {}
+	w.write_u64_le(seed) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode split seed')
+	}
+	write_str_lp(mut w, group_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode group_id for split hash')
+	}
 	written := w.written_len()
 	dig := inspect.sha256_bytes(unsafe { buf[..written] })
 	sum := dig.bytes()
@@ -1075,23 +1392,211 @@ fn split_by_group_hash(seed u64, group_id string, rule SplitRule) aieval.Dataset
 	return .test
 }
 
-fn compute_rule_digest(rule SplitRule) inspect.Digest {
-	mut buf := []u8{len: 32, cap: 32}
+fn compute_rule_digest(rule SplitRule) !inspect.Digest {
+	mut buf := []u8{len: 21, cap: 21}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
 		unsafe { buf.free() }
 	}
 	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(32)) or {
 		errors.destroy_error(err)
-		return inspect.sha256_bytes([]u8{})
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to initialize rule digest writer')
 	}
-	w.write_u8(u8(rule.strategy)) or {}
-	w.write_u64_le(rule.seed) or {}
-	w.write_u32_le(rule.train_bps) or {}
-	w.write_u32_le(rule.validation_bps) or {}
-	w.write_u32_le(rule.test_bps) or {}
+	w.write_u8(u8(rule.strategy)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode rule strategy')
+	}
+	w.write_u64_le(rule.seed) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode rule seed')
+	}
+	w.write_u32_le(rule.train_bps) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode rule train_bps')
+	}
+	w.write_u32_le(rule.validation_bps) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode rule validation_bps')
+	}
+	w.write_u32_le(rule.test_bps) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode rule test_bps')
+	}
 	written := w.written_len()
 	return inspect.sha256_bytes(unsafe { buf[..written] })
+}
+
+const dataset_snapshot_tag = 'robotics.dataset.snapshot.v1'
+
+fn compute_dataset_snapshot_digest(manifest_digest inspect.Digest, episodes []Episode) !inspect.Digest {
+	mut cap_bytes := checked_add_int(dataset_snapshot_tag.len, 32 + 8)!
+	for i := 0; i < episodes.len; i++ {
+		cap_bytes = checked_add_int(cap_bytes, lp_str_size(episodes[i].ep_id_val)!)!
+		cap_bytes = checked_add_int(cap_bytes, lp_str_size(episodes[i].group_id_val)!)!
+		cap_bytes = checked_add_int(cap_bytes, 32)!
+	}
+	mut buf := []u8{len: cap_bytes, cap: cap_bytes}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	mut w := codec.new_writer_into(mut buf, .little, dataset_codec_limits(cap_bytes)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to initialize dataset snapshot writer')
+	}
+	for i := 0; i < dataset_snapshot_tag.len; i++ {
+		w.write_u8(dataset_snapshot_tag[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode snapshot tag')
+		}
+	}
+	mb := manifest_digest.bytes()
+	for i := 0; i < 32; i++ {
+		w.write_u8(mb[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode manifest digest')
+		}
+	}
+	w.write_u64_le(u64(episodes.len)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode episode count')
+	}
+	for i := 0; i < episodes.len; i++ {
+		ep := &episodes[i]
+		write_str_lp(mut w, ep.ep_id_val) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode episode id for snapshot')
+		}
+		write_str_lp(mut w, ep.group_id_val) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode group id for snapshot')
+		}
+		eb := ep.digest_val.bytes()
+		for j := 0; j < 32; j++ {
+			w.write_u8(eb[j]) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failed to encode episode digest for snapshot')
+			}
+		}
+	}
+	written := w.written_len()
+	return inspect.sha256_bytes(unsafe { buf[..written] })
+}
+
+fn dataset_has_episode_id(st &DatasetState, ep_id string) bool {
+	if st.ep_index.len == 0 {
+		return false
+	}
+	mask := u64(st.ep_index.len - 1)
+	mut pos := int(fnv1a_64_str(ep_id) & mask)
+	for {
+		cur := st.ep_index[pos]
+		if cur == 0 {
+			return false
+		}
+		if st.episodes[cur - 1].ep_id_val == ep_id {
+			return true
+		}
+		pos = int(u64(pos + 1) & mask)
+	}
+	return false
+}
+
+fn dataset_insert_episode_index(mut st DatasetState, ep_idx int) ! {
+	if u64(st.episodes.len) * 2 > u64(st.ep_index.len) {
+		new_cap := index_table_cap(st.episodes.len)!
+		mut next_tbl := []int{len: new_cap, cap: new_cap}
+		unsafe { next_tbl.flags.set(.noslices) }
+		mask := u64(new_cap - 1)
+		for i := 0; i < st.episodes.len; i++ {
+			mut pos := int(fnv1a_64_str(st.episodes[i].ep_id_val) & mask)
+			for next_tbl[pos] != 0 {
+				pos = int(u64(pos + 1) & mask)
+			}
+			next_tbl[pos] = i + 1
+		}
+		unsafe {
+			if st.ep_index.cap > 0 {
+				st.ep_index.free()
+			}
+		}
+		st.ep_index = next_tbl
+		return
+	}
+	mask := u64(st.ep_index.len - 1)
+	mut pos := int(fnv1a_64_str(st.episodes[ep_idx].ep_id_val) & mask)
+	for st.ep_index[pos] != 0 {
+		pos = int(u64(pos + 1) & mask)
+	}
+	st.ep_index[pos] = ep_idx + 1
+}
+
+fn group_bucket_less_or_eq(a GroupBucket, b GroupBucket) bool {
+	cmp := a.earliest.compare_in_domain(b.earliest) or {
+		errors.destroy_error(err)
+		0
+	}
+	if cmp != 0 {
+		return cmp < 0
+	}
+	return a.group_id <= b.group_id
+}
+
+fn sort_group_buckets_stable(mut groups []GroupBucket) {
+	m := groups.len
+	if m <= 1 {
+		return
+	}
+	mut scratch := []GroupBucket{len: m, cap: m}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		unsafe { scratch.free() }
+	}
+	mut width := 1
+	for width < m {
+		mut left := 0
+		for left < m {
+			mut mid := left + width
+			if mid > m {
+				mid = m
+			}
+			mut right := left + width * 2
+			if right > m {
+				right = m
+			}
+			mut i := left
+			mut j := mid
+			mut k := left
+			for i < mid && j < right {
+				if group_bucket_less_or_eq(groups[i], groups[j]) {
+					scratch[k] = groups[i]
+					i++
+				} else {
+					scratch[k] = groups[j]
+					j++
+				}
+				k++
+			}
+			for i < mid {
+				scratch[k] = groups[i]
+				i++
+				k++
+			}
+			for j < right {
+				scratch[k] = groups[j]
+				j++
+				k++
+			}
+			for p := left; p < right; p++ {
+				groups[p] = scratch[p]
+			}
+			left += width * 2
+		}
+		if width > max_int / 2 {
+			break
+		}
+		width *= 2
+	}
 }
 
 // new_dataset allocates an empty Dataset bound to cfg and a validated DatasetManifest.
@@ -1100,12 +1605,16 @@ pub fn new_dataset(cfg DatasetConfig, manifest &DatasetManifest) !Dataset {
 	if manifest == unsafe { nil } || !manifest.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset manifest')
 	}
-	mut eps := []Episode{cap: cfg.max_episodes}
+	init_cap := if cfg.max_episodes < 64 { cfg.max_episodes } else { 64 }
+	mut eps := []Episode{cap: init_cap}
 	unsafe { eps.flags.set(.noslices) }
+	mut ep_idx := []int{len: 16, cap: 16}
+	unsafe { ep_idx.flags.set(.noslices) }
 	mut st := &DatasetState{
 		cfg:      cfg
 		manifest: manifest.clone()
 		episodes: eps
+		ep_index: ep_idx
 	}
 	st.mtx.init()
 	return Dataset{
@@ -1139,12 +1648,45 @@ pub fn (mut d Dataset) add_episode(ep &Episode) ! {
 	if ep.dom_val != d.state.cfg.clock_domain || ep.dom_id_val != d.state.cfg.clock_domain_id {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'episode clock domain mismatches dataset')
 	}
-	for i := 0; i < d.state.episodes.len; i++ {
-		if d.state.episodes[i].ep_id_val == ep.ep_id_val {
-			return errors.new_literal(err_duplicate_episode, .conflict, 'duplicate episode_id in dataset')
-		}
+	if dataset_has_episode_id(d.state, ep.ep_id_val) {
+		return errors.new_literal(err_duplicate_episode, .conflict, 'duplicate episode_id in dataset')
 	}
+	ep_idx := d.state.episodes.len
 	d.state.episodes << ep.clone()
+	dataset_insert_episode_index(mut d.state, ep_idx) or {
+		mut last := d.state.episodes[ep_idx]
+		last.destroy()
+		unsafe {
+			d.state.episodes.len = ep_idx
+		}
+		return err
+	}
+}
+
+// snapshot_digest returns the deterministic SHA-256 identity digest over d's manifest and ordered episodes.
+pub fn (mut d Dataset) snapshot_digest() !inspect.Digest {
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	d.state.mtx.lock()
+	defer {
+		d.state.mtx.unlock()
+	}
+	return compute_dataset_snapshot_digest(d.state.manifest.digest(), d.state.episodes)
+}
+
+// verify_split_matches fails closed if summary is uninitialized or does not match d's current snapshot digest.
+pub fn (mut d Dataset) verify_split_matches(summary &SplitSummary) ! {
+	if d.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized dataset')
+	}
+	if summary == unsafe { nil } || !summary.is_valid() || !summary.dataset_digest_v.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized split summary')
+	}
+	cur_dig := d.snapshot_digest()!
+	if !summary.dataset_digest_v.equal(cur_dig) {
+		return errors.new_literal(err_data_leakage, .conflict, 'split summary does not match current dataset snapshot')
+	}
 }
 
 // episode_count returns the number of episodes stored in d.
@@ -1196,55 +1738,64 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 		d.state.mtx.unlock()
 	}
 	n := d.state.episodes.len
+	rule_dig := compute_rule_digest(rule)!
+	ds_dig := compute_dataset_snapshot_digest(d.state.manifest.digest(), d.state.episodes)!
 	mut groups := []GroupBucket{cap: n}
 	unsafe { groups.flags.set(.noslices) }
 	defer {
 		unsafe { groups.free() }
 	}
+	slot_cap := index_table_cap(n)!
+	mask := u64(slot_cap - 1)
+	mut group_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe { group_slots.flags.set(.noslices) }
+	defer {
+		unsafe { group_slots.free() }
+	}
+	mut ep_group_idx := []int{len: n, cap: n}
+	unsafe { ep_group_idx.flags.set(.noslices) }
+	defer {
+		unsafe { ep_group_idx.free() }
+	}
 	for i := 0; i < n; i++ {
 		ep := &d.state.episodes[i]
-		mut found_idx := -1
-		for g := 0; g < groups.len; g++ {
-			if groups[g].group_id == ep.group_id_val {
-				found_idx = g
+		gid := ep.group_id_val
+		mut pos := int(fnv1a_64_str(gid) & mask)
+		mut gidx := -1
+		for {
+			cur := group_slots[pos]
+			if cur == 0 {
+				gidx = groups.len
+				groups << GroupBucket{
+					group_id: gid
+					earliest: ep.started_val
+					split:    .unset
+				}
+				group_slots[pos] = gidx + 1
 				break
 			}
-		}
-		if found_idx < 0 {
-			groups << GroupBucket{
-				group_id: ep.group_id_val
-				earliest: ep.started_val
-				split:    .unset
-			}
-		} else {
-			cmp := ep.started_val.compare_in_domain(groups[found_idx].earliest) or {
-				errors.destroy_error(err)
-				0
-			}
-			if cmp < 0 {
-				groups[found_idx].earliest = ep.started_val
-			}
-		}
-	}
-	if rule.strategy == .deterministic_group_hash {
-		for g := 0; g < groups.len; g++ {
-			groups[g].split = split_by_group_hash(rule.seed, groups[g].group_id, rule)
-		}
-	} else {
-		// .chronological_group_cut: sort by (earliest, group_id)
-		for i := 0; i < groups.len; i++ {
-			for j := i + 1; j < groups.len; j++ {
-				cmp := groups[j].earliest.compare_in_domain(groups[i].earliest) or {
+			if groups[cur - 1].group_id == gid {
+				gidx = cur - 1
+				cmp := ep.started_val.compare_in_domain(groups[gidx].earliest) or {
 					errors.destroy_error(err)
 					0
 				}
-				if cmp < 0 || (cmp == 0 && groups[j].group_id < groups[i].group_id) {
-					tmp := groups[i]
-					groups[i] = groups[j]
-					groups[j] = tmp
+				if cmp < 0 {
+					groups[gidx].earliest = ep.started_val
 				}
+				break
 			}
+			pos = int(u64(pos + 1) & mask)
 		}
+		ep_group_idx[i] = gidx
+	}
+	if rule.strategy == .deterministic_group_hash {
+		for g := 0; g < groups.len; g++ {
+			groups[g].split = split_by_group_hash(rule.seed, groups[g].group_id, rule)!
+		}
+	} else {
+		// .chronological_group_cut: O(G log G) stable sort by (earliest, group_id)
+		sort_group_buckets_stable(mut groups)
 		m := groups.len
 		for k := 0; k < m; k++ {
 			pos_bps := u64(k) * u64(10000) / u64(m)
@@ -1256,6 +1807,17 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 				groups[k].split = .test
 			}
 		}
+		// Rebuild group_slots against sorted positions for O(1) assignment emission.
+		for p := 0; p < group_slots.len; p++ {
+			group_slots[p] = 0
+		}
+		for g := 0; g < groups.len; g++ {
+			mut pos := int(fnv1a_64_str(groups[g].group_id) & mask)
+			for group_slots[pos] != 0 {
+				pos = int(u64(pos + 1) & mask)
+			}
+			group_slots[pos] = g + 1
+		}
 	}
 	mut assignments := []SplitAssignment{cap: n}
 	unsafe { assignments.flags.set(.noslices) }
@@ -1265,10 +1827,21 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 	for i := 0; i < n; i++ {
 		ep := &d.state.episodes[i]
 		mut sp := aieval.DatasetSplit.test
-		for g := 0; g < groups.len; g++ {
-			if groups[g].group_id == ep.group_id_val {
-				sp = groups[g].split
-				break
+		if rule.strategy == .deterministic_group_hash {
+			sp = groups[ep_group_idx[i]].split
+		} else {
+			gid := ep.group_id_val
+			mut pos := int(fnv1a_64_str(gid) & mask)
+			for {
+				cur := group_slots[pos]
+				if cur == 0 {
+					break
+				}
+				if groups[cur - 1].group_id == gid {
+					sp = groups[cur - 1].split
+					break
+				}
+				pos = int(u64(pos + 1) & mask)
 			}
 		}
 		match sp {
@@ -1279,78 +1852,119 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 		append_split_assignment(mut assignments, ep, sp)
 	}
 	return SplitSummary{
-		train_cnt:     train_cnt
-		val_cnt:       val_cnt
-		test_cnt:      test_cnt
-		leakage_val:   false
-		rule_digest_v: compute_rule_digest(rule)
-		initialized:   true
-		assignments:   assignments
+		train_cnt:        train_cnt
+		val_cnt:          val_cnt
+		test_cnt:         test_cnt
+		leakage_val:      false
+		rule_digest_v:    rule_dig
+		dataset_digest_v: ds_dig
+		initialized:      true
+		assignments:      assignments
 	}
 }
 
-struct GroupSplitPair {
-	group_id string
-	split    aieval.DatasetSplit
-}
-
-// verify_no_leakage independently audits summary and fails with err_data_leakage if any group_id appears in >1 split.
+// verify_no_leakage independently audits summary in O(N) and fails with err_data_leakage
+// if any group_id spans >1 split or any episode_id appears more than once.
 pub fn verify_no_leakage(summary &SplitSummary) ! {
-	if summary == unsafe { nil } || !summary.is_valid() {
+	if summary == unsafe { nil } || !summary.is_valid() || !summary.dataset_digest_v.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized split summary')
 	}
-	mut seen := []GroupSplitPair{cap: summary.assignments.len}
-	unsafe { seen.flags.set(.noslices) }
-	defer {
-		unsafe { seen.free() }
+	n := summary.assignments.len
+	slot_cap := index_table_cap(n)!
+	mask := u64(slot_cap - 1)
+	mut group_slots := []int{len: slot_cap, cap: slot_cap}
+	mut ep_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe {
+		group_slots.flags.set(.noslices)
+		ep_slots.flags.set(.noslices)
 	}
-	for i := 0; i < summary.assignments.len; i++ {
+	defer {
+		unsafe {
+			group_slots.free()
+			ep_slots.free()
+		}
+	}
+	for i := 0; i < n; i++ {
 		a := &summary.assignments[i]
-		mut found := false
-		for j := 0; j < seen.len; j++ {
-			if seen[j].group_id == a.group_id_val {
-				if seen[j].split != a.split_val {
-					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
-				}
-				found = true
+		mut epos := int(fnv1a_64_str(a.ep_id_val) & mask)
+		for {
+			cur := ep_slots[epos]
+			if cur == 0 {
+				ep_slots[epos] = i + 1
 				break
 			}
-		}
-		if !found {
-			seen << GroupSplitPair{
-				group_id: a.group_id_val
-				split:    a.split_val
+			if summary.assignments[cur - 1].ep_id_val == a.ep_id_val {
+				return errors.new_literal(err_data_leakage, .conflict, 'duplicate episode_id across split assignments')
 			}
+			epos = int(u64(epos + 1) & mask)
+		}
+		mut gpos := int(fnv1a_64_str(a.group_id_val) & mask)
+		for {
+			cur := group_slots[gpos]
+			if cur == 0 {
+				group_slots[gpos] = i + 1
+				break
+			}
+			if summary.assignments[cur - 1].group_id_val == a.group_id_val {
+				if summary.assignments[cur - 1].split_val != a.split_val {
+					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
+				}
+				break
+			}
+			gpos = int(u64(gpos + 1) & mask)
 		}
 	}
 }
 
-// verify_assignments_no_leakage independently audits arbitrary SplitAssignmentSpecs, failing with err_data_leakage if any group spans >1 split.
+// verify_assignments_no_leakage independently audits arbitrary SplitAssignmentSpecs in O(N),
+// failing with err_data_leakage if any group spans >1 split or any episode_id repeats across assignments.
 pub fn verify_assignments_no_leakage(assignments []SplitAssignmentSpec) ! {
 	for a in assignments {
 		a.validate()!
 	}
-	mut seen := []GroupSplitPair{cap: assignments.len}
-	unsafe { seen.flags.set(.noslices) }
-	defer {
-		unsafe { seen.free() }
+	n := assignments.len
+	slot_cap := index_table_cap(n)!
+	mask := u64(slot_cap - 1)
+	mut group_slots := []int{len: slot_cap, cap: slot_cap}
+	mut ep_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe {
+		group_slots.flags.set(.noslices)
+		ep_slots.flags.set(.noslices)
 	}
-	for a in assignments {
-		mut found := false
-		for j := 0; j < seen.len; j++ {
-			if seen[j].group_id == a.group_id {
-				if seen[j].split != a.split {
-					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
-				}
-				found = true
+	defer {
+		unsafe {
+			group_slots.free()
+			ep_slots.free()
+		}
+	}
+	for i := 0; i < n; i++ {
+		a := assignments[i]
+		mut epos := int(fnv1a_64_str(a.episode_id) & mask)
+		for {
+			cur := ep_slots[epos]
+			if cur == 0 {
+				ep_slots[epos] = i + 1
 				break
 			}
-		}
-		if !found {
-			seen << GroupSplitPair{
-				group_id: a.group_id
-				split:    a.split
+			if assignments[cur - 1].episode_id == a.episode_id {
+				return errors.new_literal(err_data_leakage, .conflict, 'duplicate episode_id across split assignments')
 			}
+			epos = int(u64(epos + 1) & mask)
+		}
+		mut gpos := int(fnv1a_64_str(a.group_id) & mask)
+		for {
+			cur := group_slots[gpos]
+			if cur == 0 {
+				group_slots[gpos] = i + 1
+				break
+			}
+			if assignments[cur - 1].group_id == a.group_id {
+				if assignments[cur - 1].split != a.split {
+					return errors.new_literal(err_data_leakage, .conflict, 'cross-split group leakage detected')
+				}
+				break
+			}
+			gpos = int(u64(gpos + 1) & mask)
 		}
 	}
 }
@@ -1360,7 +1974,12 @@ fn destroy_dataset_state(mut st DatasetState) {
 	for i := 0; i < st.episodes.len; i++ {
 		st.episodes[i].destroy()
 	}
-	unsafe { st.episodes.free() }
+	unsafe {
+		st.episodes.free()
+		if st.ep_index.cap > 0 {
+			st.ep_index.free()
+		}
+	}
 	st.mtx.destroy()
 }
 

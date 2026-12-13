@@ -392,3 +392,86 @@ fn test_equal_timestamp_update_replaces_last_sample() ! {
 	res := tree.lookup(f_a, f_b, t0)!
 	assert math.abs(res.transform.translation().x() - 5.0) < 1e-12
 }
+
+fn tf_writer_worker(tree_ptr &TransformTree, f_parent spatial.FrameId, f_child spatial.FrameId, base_ns u64, count int) {
+	mut tree := unsafe { &TransformTree(tree_ptr) }
+	for i := 0; i < count; i++ {
+		ts := provenance.from_device_clock(1, base_ns + u64(i) * u64(10_000_000)) or {
+			errors.destroy_error(err)
+			continue
+		}
+		pt := geometry.new_point3(f64(i), 0.0, 0.0, units.unit_meter()) or {
+			errors.destroy_error(err)
+			continue
+		}
+		tr := spatial.new_transform(f_parent, f_child, pt, spatial.quaternion_identity()) or {
+			errors.destroy_error(err)
+			continue
+		}
+		if mut tt := new_timed_transform(tr, ts, quality.valid()) {
+			tree.update_transform(&tt) or { errors.destroy_error(err) }
+			tt.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn tf_reader_worker(tree_ptr &TransformTree, f_root spatial.FrameId, f_leaf spatial.FrameId, query_ns u64, iters int) {
+	mut tree := unsafe { &TransformTree(tree_ptr) }
+	ts := provenance.from_device_clock(1, query_ns) or {
+		errors.destroy_error(err)
+		return
+	}
+	for _ in 0 .. iters {
+		if _ := tree.lookup(f_root, f_leaf, ts) {
+		} else {
+			errors.destroy_error(err)
+		}
+		if _ := tree.can_transform(f_root, f_leaf, ts) {
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_transform_tree_concurrent_spawn_access() ! {
+	f_map := robotics.new_frame_id('map')!
+	f_base := robotics.new_frame_id('base_link')!
+	f_arm := robotics.new_frame_id('arm')!
+	f_cam := robotics.new_frame_id('cam')!
+
+	mut cfg := make_default_tree_cfg(.interpolate_linear_slerp)
+	cfg = TreeConfig{
+		...cfg
+		max_history_per_edge: 32
+		max_age:              10 * time.second
+	}
+	mut tree := &TransformTree{}
+	defer {
+		tree.destroy()
+		unsafe { free(tree) }
+	}
+	tree_v := new_transform_tree(cfg)!
+	unsafe {
+		*tree = tree_v
+	}
+
+	t0 := provenance.from_device_clock(1, 1_000_000_000)!
+	mount := spatial.new_transform(f_base, f_cam, geometry.new_point3(0.0, 0.0, 0.5,
+		units.unit_meter())!, spatial.quaternion_identity())!
+	tree.register_static(f_base, f_cam, mount, t0, quality.valid())!
+
+	w1 := spawn tf_writer_worker(tree, f_map, f_base, 1_000_000_000, 24)
+	w2 := spawn tf_writer_worker(tree, f_base, f_arm, 1_000_000_000, 24)
+	r1 := spawn tf_reader_worker(tree, f_map, f_cam, 1_050_000_000, 32)
+	r2 := spawn tf_reader_worker(tree, f_map, f_arm, 1_050_000_000, 32)
+	w1.wait()
+	w2.wait()
+	r1.wait()
+	r2.wait()
+
+	t_check := provenance.from_device_clock(1, 1_100_000_000)!
+	res := tree.lookup(f_map, f_cam, t_check)!
+	assert math.abs(res.transform.translation().z() - 0.5) < 1e-12
+}

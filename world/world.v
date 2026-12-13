@@ -1269,6 +1269,26 @@ fn append_sample_time(mut buf []u8, t provenance.SampleTime) {
 	}
 }
 
+fn world_checked_add(a int, b int) !int {
+	if a < 0 || b < 0 || a > max_int - b {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'world snapshot digest buffer overflow')
+	}
+	return a + b
+}
+
+fn world_frame_name_bytes(f spatial.FrameId) int {
+	fname := f.name()
+	n := fname.len
+	if fname != '' {
+		unsafe { fname.free() }
+	}
+	return 4 + n
+}
+
+fn world_pose_bytes(p spatial.Pose) int {
+	return world_frame_name_bytes(p.frame()) + 56
+}
+
 // snapshot captures an immutable digested WorldSnapshot at timestamp now.
 pub fn (mut wm WorldModel) snapshot(now provenance.SampleTime) !WorldSnapshot {
 	if wm.state == unsafe { nil } {
@@ -1298,8 +1318,53 @@ pub fn (mut wm WorldModel) snapshot(now provenance.SampleTime) !WorldSnapshot {
 	}
 
 	tag := 'robotics.world.snapshot.v1'
-	mut buf_cap := tag.len + 128 + wm.state.cfg.world_id.len + wm.state.facts.len * 192 +
-		wm.state.estimates.len * 160 + wm.state.missing.len * 32
+	// Exact checked preimage capacity:
+	// tag + world_id(4+len) + root_frame + convention(4) + rev(8) + scene_rev(8) + now(34) + facts_len(4)
+	mut buf_cap := world_checked_add(tag.len, 4)!
+	buf_cap = world_checked_add(buf_cap, wm.state.cfg.world_id.len)!
+	buf_cap = world_checked_add(buf_cap, world_frame_name_bytes(wm.state.cfg.root_frame))!
+	buf_cap = world_checked_add(buf_cap, 4 + 8 + 8 + 34 + 4)!
+	for i := 0; i < wm.state.facts.len; i++ {
+		f := wm.state.facts[i].state
+		buf_cap = world_checked_add(buf_cap, 4)!
+		buf_cap = world_checked_add(buf_cap, f.ref_val.entity_id().len)!
+		buf_cap = world_checked_add(buf_cap, world_frame_name_bytes(f.ref_val.frame()))!
+		// origin(4) + has_pose(1) + has_bnd(1) + quality(12) + obs_at(34) = 52
+		buf_cap = world_checked_add(buf_cap, 52)!
+		if f.has_pose_v {
+			buf_cap = world_checked_add(buf_cap, world_pose_bytes(f.pose_val))!
+		}
+		if f.has_bnd_v {
+			buf_cap = world_checked_add(buf_cap, 48)!
+		}
+	}
+	buf_cap = world_checked_add(buf_cap, 4)!
+	for i := 0; i < wm.state.estimates.len; i++ {
+		e := wm.state.estimates[i].state
+		buf_cap = world_checked_add(buf_cap, 4)!
+		buf_cap = world_checked_add(buf_cap, e.ref_val.entity_id().len)!
+		buf_cap = world_checked_add(buf_cap, world_frame_name_bytes(e.ref_val.frame()))!
+		buf_cap = world_checked_add(buf_cap, 4)!
+		buf_cap = world_checked_add(buf_cap, e.label_val.len)!
+		// conf(8) + has_bnd(1) + quality(12) + drift(4) + obs_at(34) = 59
+		buf_cap = world_checked_add(buf_cap, 59)!
+		if e.has_bnd_v {
+			buf_cap = world_checked_add(buf_cap, 48)!
+		}
+	}
+	buf_cap = world_checked_add(buf_cap, 4)!
+	for i := 0; i < wm.state.missing.len; i++ {
+		buf_cap = world_checked_add(buf_cap, 4)!
+		buf_cap = world_checked_add(buf_cap, wm.state.missing[i].len)!
+	}
+	buf_cap = world_checked_add(buf_cap, 1)!
+	if wm.state.has_loc {
+		// eff_loc_state(4) + loc_stale(1) + has_pose(1)
+		buf_cap = world_checked_add(buf_cap, 6)!
+		if lp := wm.state.loc.pose() {
+			buf_cap = world_checked_add(buf_cap, world_pose_bytes(lp))!
+		}
+	}
 	mut buf := []u8{cap: buf_cap}
 	unsafe { buf.flags.set(.noslices) }
 	defer {
