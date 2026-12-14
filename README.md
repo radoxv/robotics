@@ -43,12 +43,11 @@ using [`tools/bootstrap_vmodules.py`](https://github.com/radoxv/.github/blob/mai
 (see the [organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test)):
 
 ```sh
-python3 tools/bootstrap_vmodules.py \
-  --bom ecosystem/versions.json \
-  --dest "$HOME/.vmodules" \
-  --modules robotics \
-  --source tarball \
-  --verify-v
+git clone https://github.com/radoxv/.github.git radoxv-distribution
+cd radoxv-distribution
+python3 tools/bootstrap_vmodules.py --bom ecosystem/versions.json \
+  --dest "$PWD/.vmodules-robotics" --modules robotics --source tarball --verify-v
+export VMODULES="$PWD/.vmodules-robotics"
 ```
 
 ### Manual fallback (`v.mod`)
@@ -221,19 +220,23 @@ From the library checkout, run the bundled end-to-end example with
 ## Verification & Development
 
 Native CI invokes the shared `radoxv/.github` workflow pinned in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Run the full local
-pre-flight suite with:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Run the local
+pre-flight suite or full Linux CI parity (including ThreadSanitizer) with:
 
 ```sh
-V_C_ERROR_BUG_REPORT_DISABLED=1 make check
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check     # local pre-flight suite (excludes TSan)
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci  # Linux CI parity (runs make check && make tsan)
 ```
 
 `make check` runs `check-imports`, `check-docs`, `ext-probe`, `fmt`, `vet`
 (across all `.v` files including `*_test.v` and DRIFT bridge tests), `test`,
 `lsan` (`-gc none` + ASan/LSan/UBSan on every test binary and example),
 `lint` (`vlint`), `bridge-provenance`, `drift-check`, and `drift-gate`.
-On GNU/Linux, `make package` builds a reproducible release archive with
-verified inner and outer `SHA256SUMS` manifests.
+`make check-ci` runs `make check` followed by `make tsan` (enabled in CI via
+`run_tsan: true`); `make check` intentionally leaves `tsan` separate so
+contributors without Linux GCC TSan experience zero drift. On GNU/Linux,
+`make package` builds a reproducible release archive with verified inner and
+outer `SHA256SUMS` manifests.
 
 ### DRIFT Assurance
 
