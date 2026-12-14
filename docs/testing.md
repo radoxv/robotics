@@ -34,11 +34,28 @@ analysis (`vlint`), and DRIFT contract verification.
    verifies vendored `drift_v` SHA-256 provenance, contract schema validity,
    scope/code binding completeness, and contract mutant kills.
 
+## Linux CI Parity (`make check-ci` / `make tsan`)
+
+Shared CI enables ThreadSanitizer (`run_tsan: true` in `.github/workflows/ci.yml`),
+which runs `make tsan` across `frames/frames_test.v`, `dataset/dataset_test.v`,
+`replay/replay_test.v`, `world/world_test.v`, `ros/ros_test.v`, and
+`diagnostics/diagnostics_test.v` under `-gc none -cc gcc -cflags '-O0 -fsanitize=thread'`
+with `setarch "$(uname -m)" -R`.
+
+`make check` intentionally leaves `tsan` out so local contributors without Linux
+GCC TSan experience zero drift. For full Linux CI parity locally, run:
+
+```sh
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci
+```
+
+`make check-ci` is equivalent to `make check && make tsan`.
+
 ## Claim Boundaries
 
 | Stage | Checks | Claim boundary |
 | --- | --- | --- |
-| Local / PR | `make check`, Windows cross-check / native CI | Fixed seeds and unit/law suites are not exhaustive; no hardware-in-the-loop or safety certification |
+| Local / PR | `make check`, `make check-ci` (`make check && make tsan` on Linux), Windows cross-check / native CI | Fixed seeds and unit/law suites are not exhaustive; no hardware-in-the-loop or safety certification |
 | DRIFT gate | `drift check`, bridge tests, contract mutants | `verified` / `killed` proves scoped contract conformance, not formal verification |
 | Opt-in Countergreen | `make countergreen` with external `COUNTERGREEN_DIR` and `COUNTERGREEN_CONFIG` | Identifies missing test assertions; opt-in review aid, not a CI release blocker |
 | Release | Protected CI, owner-approved DRIFT contracts, reproducible `make package`, SLSA attestation, Assertide closeout | Missing evidence blocks qualification; simulation passes never certify real-world safety |
