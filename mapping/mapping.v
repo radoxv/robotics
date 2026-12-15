@@ -509,9 +509,38 @@ pub fn (pc &PointCloud) observed_at() provenance.SampleTime {
 	return pc.obs_at
 }
 
+// quality returns pc's observations.quality.Quality metadata.
+pub fn (pc &PointCloud) quality() quality.Quality {
+	return pc.qual_val
+}
+
+// max_age returns pc's freshness duration policy.
+pub fn (pc &PointCloud) max_age() time.Duration {
+	return pc.max_age_val
+}
+
+// has_intensities reports whether pc stores per-point intensities.
+pub fn (pc &PointCloud) has_intensities() bool {
+	return pc.has_int
+}
+
 // memory_bytes returns pc's reserved RAM footprint in bytes.
 pub fn (pc &PointCloud) memory_bytes() u64 {
 	return pc.mem_bytes
+}
+
+// intensity_at returns the finite intensity at index, failing closed if intensities are disabled.
+pub fn (pc &PointCloud) intensity_at(index int) !f32 {
+	if !pc.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'point cloud is uninitialized')
+	}
+	if !pc.has_int {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'point cloud has no intensities')
+	}
+	if index < 0 || index >= pc.intensities.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'point index out of bounds')
+	}
+	return pc.intensities[index]
 }
 
 // push_point appends a finite 3D point (and intensity when enabled), failing atomically on overflow or NaN.

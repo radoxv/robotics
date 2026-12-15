@@ -193,7 +193,7 @@ From the library checkout, run the bundled end-to-end example with
 - `robotics.sensors`: capability-gated `Sensor` adapter with versioned `Calibration` expiry checks (`accesses_hardware_directly() == false`, `trusts_uncalibrated_frames_silently() == false`).
 - `robotics.perception`: probabilistic `Detection`, `Segmentation`, and `PerceptionReport` with decompression-bomb guards, model digests, and drift status (`grants_physical_authority() == false`, `produces_deterministic_ground_truth() == false`).
 - `robotics.fusion`: unit-, frame-, and clock-domain-checked scalar and pose fusion with `.independent_inverse_variance` and `.covariance_intersection` (`assumes_uncorrelated_without_policy() == false`).
-- `robotics.mapping`: RAM-bounded `OccupancyMap` (`.unknown` strictly distinct from `.free`) and `PointCloud` (`performs_motion_planning() == false`, `treats_unknown_as_free() == false`).
+- `robotics.mapping`: RAM-bounded `OccupancyMap` (`.unknown` strictly distinct from `.free`) and `PointCloud` with deterministic floor-indexed 3D voxel-grid downsampling (`voxel_downsample`, `voxel_downsample_into`) (`performs_motion_planning() == false`, `treats_unknown_as_free() == false`).
 - `robotics.localization`: `observations.Estimate[spatial.Pose]` wrapper, explicit `.unknown`/`.stale`/`.degraded`/`.lost` status, and offline ATE evaluation (`guarantees_global_convergence() == false`).
 - `robotics.world`: `WorldSnapshot` separating observed `WorldFact`s from probabilistic `WorldEstimate`s and preserving missing entity markers (`fabricates_missing_observations() == false`, `merges_estimates_as_ground_truth() == false`).
 - `robotics.tasks`: declarative `TaskSpec` validation against fresh world snapshots and `ai.skills.SkillCatalog` without physical dispatch (`dispatches_physical_actuation() == false`, `authorizes_implicitly() == false`).
@@ -212,7 +212,7 @@ From the library checkout, run the bundled end-to-end example with
 - [API Design Standard](docs/api-design.md)
 - [Ownership, Lifetime (`-gc none`) & Error Atomicity](docs/ownership-lifetime.md)
 - [Mathematical Laws & Independent Oracles](docs/laws.md)
-- [DRIFT Behaviour Contracts](docs/contract.md) (17 contracts / 158 cases)
+- [DRIFT Behaviour Contracts](docs/contract.md) (17 contracts / 167 cases)
 - [Testing & Verification Strategy](docs/testing.md)
 - [DRIFT Governance](docs/governance.md) · [Evidence & Reproducibility](docs/evidence.md) · [Release Checklist](docs/release.md)
 - [Changelog](CHANGELOG.md)

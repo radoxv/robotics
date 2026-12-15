@@ -4,6 +4,39 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **`robotics.mapping` deterministic 3D voxel-grid centroid downsampling (`AD-83`):**
+  - Add `VoxelDownsampleConfig`, `required_voxel_memory_bytes`, `voxel_downsample`,
+    and self-alias-safe error-atomic `voxel_downsample_into`, plus read-only
+    `PointCloud` metadata/intensity accessors (`quality`, `max_age`,
+    `has_intensities`, `intensity_at`).
+  - Index 3D cells strictly via IEEE-754 binary64 `math.floor(c / resolution)`
+    (with negative quotient-underflow handling so strictly negative values never
+    merge into voxel `0`), failing closed on non-positive/non-finite `resolution`,
+    non-finite coordinates/intensities, quotient overflow, or coordinates
+    exceeding exact binary64 integer representability (`|floor(c / res)| > 2^53 - 1`)
+    before any float-to-`i64` cast.
+  - Guarantee bit-exact permutation invariance across input point orderings via
+    per-call keyed SplitMix64 hash grouping with long-probe reseeding, canonical
+    `(vx, vy, vz)` voxel sorting, and canonical within-cell `(x, y, z, intensity)`
+    sorting prior to compensated Neumaier centroid reduction (power-of-two `2^-40`
+    scaled for extreme spans `> 1e290`, unshifted `f64` Neumaier for mixed-sign
+    `f32` intensities, clamped to each cell's observed `[min, max]` span so every
+    centroid stays within its own voxel cell and every cell point lies within
+    `sqrt(3) * resolution`).
+  - Enforce explicit `max_voxels` and ABI payload `max_memory_bytes` ceilings
+    (excluding V runtime/allocator headers, matching `PointCloudConfig` and
+    `OccupancyGridConfig`; incremental workspace payload for
+    `voxel_downsample_into`, preserving `dst.max_age()` policy like
+    `transform_into`) before every allocation under both GC and `-gc none`
+    (0 leaks under ASan/LSan/UBSan, 0 races under ThreadSanitizer with
+    `mapping/mapping_test.v` added to `make tsan`).
+- **Ecosystem pins & release evidence:**
+  - Sync all 27 transitive `v_deps` pins in `.github/workflows/ci.yml` to the
+    latest verified ecosystem releases and enable `attach_drift_evidence: true`
+    in `.github/workflows/release.yml`.
+
 ## 0.2.0
 
 - **`robotics.dataset` versioned `v2` `Episode.digest()` & missing-sample hygiene (`F1`, `F2`, `A7`, `A9`):**

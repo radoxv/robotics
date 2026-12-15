@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "robotics-mapping"
-intent = "Verify robotics.mapping: non-planner boundary, strict .unknown vs .free occupancy initialization and conservation, RAM limit enforcement before allocation, log-odds thresholding, PointCloud bounds and error-atomic rigid transform_into, and stale map/cloud rejection."
+intent = "Verify robotics.mapping: non-planner boundary, strict .unknown vs .free occupancy initialization and conservation, RAM limit enforcement before allocation, log-odds thresholding, PointCloud bounds, error-atomic rigid transform_into, deterministic 3D floor-indexed voxel_downsample / voxel_downsample_into with permutation invariance and overflow/budget guards, and stale map/cloud rejection."
 
 [use]
 profile = "robotics-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = ["robotics.v"]
 
 [bind]
-code = ["mapping/mapping.v"]
+code = ["mapping/mapping.v", "mapping/voxel.v"]
 
 [cases.honest-no-planning-and-unknown-distinct-predicates]
 at = ["unit"]
@@ -96,6 +96,93 @@ when.int_input = 99
 then.ok = false
 then.error_code = "220704"
 then.category = "invalid_input"
+
+[cases.voxel-downsample-negative-origin-floor-not-truncation]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_negative_origin_floor"
+when.num_input = 0.1
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.voxel-downsample-permutation-invariant-canonical-order]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_permutation_invariant"
+when.num_input = 0.25
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.voxel-downsample-empty-cloud-preserves-metadata]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_empty_preserves_metadata"
+when.num_input = 0.2
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.voxel-downsample-rejects-non-positive-resolution]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_reject_resolution"
+when.num_input = 0.0
+then.ok = false
+then.error_code = "220701"
+then.category = "invalid_input"
+
+[cases.voxel-downsample-rejects-out-of-range-coordinate]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_reject_coord_overflow"
+then.ok = false
+then.error_code = "220704"
+then.category = "invalid_input"
+
+[cases.voxel-downsample-rejects-max-voxels-cap]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_reject_max_voxels"
+when.int_limit = 2
+then.ok = false
+then.error_code = "220710"
+then.category = "limit_exceeded"
+
+[cases.voxel-downsample-rejects-memory-budget-exceeded]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_reject_memory_budget"
+when.int_limit = 1
+then.ok = false
+then.error_code = "220705"
+then.category = "limit_exceeded"
+
+[cases.voxel-downsample-into-undersized-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_into_undersized_atomic"
+when.int_limit = 1
+then.ok = false
+then.error_code = "220711"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.voxel-downsample-into-preserves-dst-policy-and-writes-centroids]
+at = ["unit"]
+writes = []
+when.operation = "mapping_voxel_into_ok_preserves_dst_policy"
+when.num_input = 0.5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:8db0b48f49d7"

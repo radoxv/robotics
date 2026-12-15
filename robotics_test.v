@@ -92,7 +92,7 @@ fn assert_clock_sync_locked(mut cs ClockSync, max_u u64, expected bool) ! {
 }
 
 fn test_honest_predicates_and_policies() ! {
-	assert version == '0.2.0'
+	assert version == '0.3.0'
 	assert !has_physical_actuation_authority()
 	assert !allows_implicit_unit_conversion()
 
