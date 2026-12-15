@@ -88,6 +88,22 @@ predicates.
 - **PointCloud Rigid-Transform Round-Trip Law:** `transform_into(T)` followed
   by `transform_into(T.inverse())` preserves every point within tolerance, and
   undersized `dst` fails atomically without mutating `dst`.
+- **3D Voxel-Grid Centroid Downsampling Law:** `voxel_downsample` and
+  `voxel_downsample_into` index every finite point via IEEE-754 binary64
+  `(floor(x/res), floor(y/res), floor(z/res))` (with negative quotient-underflow
+  handling, never truncating toward zero), reject non-positive or non-finite
+  resolutions and coordinates whose voxel index exceeds exact binary64 integer
+  representability (`|floor(c/res)| > 2^53 - 1`) before `i64` conversion,
+  produce bit-exact identical IEEE-754 outputs across arbitrary input
+  permutations via canonical cell `(vx, vy, vz)` and within-cell
+  `(x, y, z, intensity)` ordering followed by compensated Neumaier reduction
+  (exact `2^-40` power-of-two scaling for spans `> 1e290`, unshifted `f64`
+  accumulation for mixed-sign `f32` intensities), keep every centroid inside its
+  own voxel cell and every source point within cell diameter `sqrt(3) * res` of
+  its centroid, enforce `max_voxels` and ABI payload `max_memory_bytes` before
+  allocation, preserve `PointCloud` metadata (`voxel_downsample` preserves
+  `src.max_age()`; `voxel_downsample_into` preserves `dst.max_age()` like
+  `transform_into`), and leave `dst` untouched on any error.
 
 ## 9. `robotics.localization`
 

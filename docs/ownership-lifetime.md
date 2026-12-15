@@ -73,8 +73,8 @@ the duration of the call and require no `destroy()`.
 
 `robotics.FreshnessPolicy`, `frames.LookupResult`, `frames.TreeConfig`,
 `model.ParseLimits`, `model.InertiaSpec`, `model.JointLimits`,
-`sensors.RawReadingMeta`, `mapping.OccupancyCounts`, `dataset.SplitRule`,
-and all enum discriminants allocate 0 bytes.
+`sensors.RawReadingMeta`, `mapping.OccupancyCounts`, `mapping.VoxelDownsampleConfig`,
+`dataset.SplitRule`, and all enum discriminants allocate 0 bytes.
 
 ## 2. V 0.5.3 `-gc none` Safeguards
 
