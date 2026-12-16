@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "robotics-replay"
-intent = "Verify robotics.replay: zero physical side effects, journal-backed authenticated Recording round-trip on deterministic simulation.VirtualClock, explicit EOF vs corruption separation on fallible ReplayCursor, HMAC tamper detection, sequence/time gap reporting, clock-domain and ordering enforcement."
+intent = "Verify robotics.replay: zero physical side effects, journal-backed authenticated Recording round-trip on deterministic simulation.VirtualClock, explicit EOF vs corruption separation on fallible ReplayCursor, HMAC tamper detection, sequence/time gap reporting, clock-domain and ordering enforcement, and authenticated sparse ReplayTimeIndex with verified seek_time restricted to observed_time_monotonic."
 
 [use]
 profile = "robotics-api@1"
@@ -91,6 +91,71 @@ when.operation = "replay_append_closed"
 then.ok = false
 then.error_code = "221109"
 then.category = "closed"
+
+[cases.time-index-authenticated-seek-first-equal-frame]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_auth_seek"
+when.text_arg = "dup-first"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 500000000
+then.text_output = "dup-first"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.time-index-rejects-recorded-sequence-order]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_reject_seq_order"
+then.ok = false
+then.error_code = "221105"
+then.category = "conflict"
+
+[cases.time-index-rejects-wall-utc-domain]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_reject_wall_utc"
+then.ok = false
+then.error_code = "221104"
+then.category = "conflict"
+
+[cases.time-index-tampered-checkpoint-hmac-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_hmac_tamper"
+then.ok = false
+then.error_code = "221106"
+then.category = "corrupt"
+
+[cases.time-index-digest-only-seek-not-authenticated]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_digest_seek"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.time-index-digest-only-tamper-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_digest_tamper"
+then.ok = false
+then.error_code = "221107"
+then.category = "corrupt"
+
+[cases.time-index-encode-undersized-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "replay_time_index_encode_undersized"
+when.int_limit = 8
+then.ok = false
+then.error_code = "221113"
+then.category = "invalid_input"
+then.bool_output = true
 
 [approval]
 behavior_ref = "dr2b:0df67a95e6e5"

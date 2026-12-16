@@ -472,6 +472,396 @@ fn run_robotics_replay_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'replay_time_index_auth_seek' {
+			first_name := ctx.when_str(case_id, 'text_arg')!
+			mut key := []u8{len: 32, cap: 32, init: u8(0x3c)}
+			defer {
+				unsafe { key.free() }
+			}
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-rec-tidx-auth'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .observed_time_monotonic
+				auth_mode:         .hmac_sha256_authenticated
+				max_frames:        16
+				max_payload_bytes: 256
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, key)!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			mut p := [u8(0x11), 0x22, 0x33]
+			defer {
+				unsafe { p.free() }
+			}
+			mut f0 := drift_replay_frame('f0', 7, 100_000_000, 1, p)!
+			defer {
+				f0.destroy()
+			}
+			mut f1 := drift_replay_frame('f1', 7, 200_000_000, 2, p)!
+			defer {
+				f1.destroy()
+			}
+			mut f2 := drift_replay_frame(first_name, 7, 500_000_000, 5, p)!
+			defer {
+				f2.destroy()
+			}
+			mut f3 := drift_replay_frame('dup-second', 7, 500_000_000, 6, p)!
+			defer {
+				f3.destroy()
+			}
+			mut f4 := drift_replay_frame('f4', 7, 1_200_000_000, 7, p)!
+			defer {
+				f4.destroy()
+			}
+			_ = rec.append(&b_ctx, &f0)!
+			_ = rec.append(&b_ctx, &f1)!
+			_ = rec.append(&b_ctx, &f2)!
+			_ = rec.append(&b_ctx, &f3)!
+			_ = rec.append(&b_ctx, &f4)!
+			vc_cfg := drift_replay_vclock_cfg()!
+			mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, vc_cfg)!
+			defer {
+				idx.destroy()
+			}
+			mut cur := rec.seek_time(&b_ctx, &idx, u64(500_000_000))!
+			defer {
+				cur.destroy()
+			}
+			int_out = i64(cur.position())
+			mut out_f, got := cur.next(&b_ctx, mut rec)!
+			assert got
+			text_out = out_f.sensor_id().clone()
+			out_f.destroy()
+			int_sec = i64(cur.virtual_now_ns())
+			mut rep := cur.report()!
+			defer {
+				rep.destroy()
+			}
+			bool_out = rep.is_authenticated() && rep.sequence_gaps() == 1
+			bool_sec = rep.is_digest_verified() && !replay.produces_physical_effects()
+		}
+		'replay_time_index_reject_seq_order' {
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-seq'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .recorded_sequence
+				auth_mode:         .unauthenticated_digest_only
+				max_frames:        8
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, []u8{})!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			if mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)
+			{
+				idx.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'replay_time_index_reject_wall_utc' {
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-wall'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .wall_utc
+				clock_domain_id:   0
+				order:             .observed_time_monotonic
+				auth_mode:         .unauthenticated_digest_only
+				max_frames:        8
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, []u8{})!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			if mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)
+			{
+				idx.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'replay_time_index_hmac_tamper' {
+			mut key := []u8{len: 32, cap: 32, init: u8(0x5d)}
+			defer {
+				unsafe { key.free() }
+			}
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-tamper'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .observed_time_monotonic
+				auth_mode:         .hmac_sha256_authenticated
+				max_frames:        16
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, key)!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			mut p := [u8(0x01), 0x02]
+			defer {
+				unsafe { p.free() }
+			}
+			for i := 0; i < 6; i++ {
+				mut f := drift_replay_frame('h', 7, u64(i + 1) * 100_000_000, u64(i + 1), p)!
+				_ = rec.append(&b_ctx, &f)!
+				f.destroy()
+			}
+			mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)!
+			defer {
+				idx.destroy()
+			}
+			need := idx.encoded_size()
+			mut wire := []u8{len: need, cap: need}
+			unsafe { wire.flags.set(.noslices) }
+			defer {
+				unsafe { wire.free() }
+			}
+			_ = idx.encode_into(mut wire)!
+			// Flip a byte inside middle checkpoint 1's body (seq_gaps_val, NOT bound directly
+			// by header_tag) so header verification passes and pivot checkpoint HMAC verification catches it.
+			hdr_len := 183 + cfg.recording_id.len
+			wire[hdr_len + 246 + 28] = u8(wire[hdr_len + 246 + 28] ^ 0x01)
+			mut bad := replay.decode_time_index(wire, 8)!
+			defer {
+				bad.destroy()
+			}
+			if mut cur := rec.seek_time(&b_ctx, &bad, u64(300_000_000)) {
+				cur.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'replay_time_index_digest_seek' {
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-dig'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .observed_time_monotonic
+				auth_mode:         .unauthenticated_digest_only
+				max_frames:        16
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, []u8{})!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			mut p := [u8(0x03), 0x04]
+			defer {
+				unsafe { p.free() }
+			}
+			for i := 0; i < 6; i++ {
+				mut f := drift_replay_frame('d', 7, u64(i + 1) * 100_000_000, u64(i + 1), p)!
+				_ = rec.append(&b_ctx, &f)!
+				f.destroy()
+			}
+			mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)!
+			defer {
+				idx.destroy()
+			}
+			mut cur := rec.seek_time(&b_ctx, &idx, u64(300_000_000))!
+			defer {
+				cur.destroy()
+			}
+			int_out = i64(cur.position())
+			mut rep := cur.report()!
+			defer {
+				rep.destroy()
+			}
+			bool_out = rep.is_authenticated()
+			bool_sec = rep.is_digest_verified()
+		}
+		'replay_time_index_digest_tamper' {
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-dtamp'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .observed_time_monotonic
+				auth_mode:         .unauthenticated_digest_only
+				max_frames:        16
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, []u8{})!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			mut p := [u8(0x05), 0x06]
+			defer {
+				unsafe { p.free() }
+			}
+			for i := 0; i < 6; i++ {
+				mut f := drift_replay_frame('dt', 7, u64(i + 1) * 100_000_000, u64(i + 1), p)!
+				_ = rec.append(&b_ctx, &f)!
+				f.destroy()
+			}
+			mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)!
+			defer {
+				idx.destroy()
+			}
+			need := idx.encoded_size()
+			mut wire := []u8{len: need, cap: need}
+			unsafe { wire.flags.set(.noslices) }
+			defer {
+				unsafe { wire.free() }
+			}
+			_ = idx.encode_into(mut wire)!
+			// Flip a byte inside middle checkpoint 1's body so header tag passes and checkpoint digest catches it.
+			hdr_len := 183 + cfg.recording_id.len
+			wire[hdr_len + 246 + 28] = u8(wire[hdr_len + 246 + 28] ^ 0x01)
+			mut bad := replay.decode_time_index(wire, 8)!
+			defer {
+				bad.destroy()
+			}
+			if mut cur := rec.seek_time(&b_ctx, &bad, u64(300_000_000)) {
+				cur.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'replay_time_index_encode_undersized' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			cfg := replay.RecordingConfig{
+				recording_id:      'drift-tidx-small'
+				schema_version:    schema.SchemaVersion{
+					major: 1
+					minor: 0
+					patch: 0
+				}
+				clock_domain:      .external_device
+				clock_domain_id:   7
+				order:             .observed_time_monotonic
+				auth_mode:         .unauthenticated_digest_only
+				max_frames:        8
+				max_payload_bytes: 128
+				max_journal_bytes: 32768
+				durability:        .memory_only
+				max_gap:           500 * time.millisecond
+			}
+			mut rec := replay.open_recording_memory(cfg, []u8{})!
+			defer {
+				rec.destroy()
+			}
+			b_ctx := bctx.background()
+			mut idx := rec.build_time_index(&b_ctx, replay.TimeIndexConfig{
+				stride:          2
+				max_checkpoints: 8
+			}, drift_replay_vclock_cfg()!)!
+			defer {
+				idx.destroy()
+			}
+			mut dst := []u8{len: lim, cap: lim, init: u8(0x6b)}
+			defer {
+				unsafe { dst.free() }
+			}
+			if _ := idx.encode_into(mut dst) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut untouched := true
+			for b in dst {
+				if b != u8(0x6b) {
+					untouched = false
+					break
+				}
+			}
+			bool_out = untouched
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -521,6 +911,13 @@ fn test_robotics_replay_contract() ! {
 		'reject-order-violation-on-append',
 		'reject-short-auth-key-for-hmac-mode',
 		'reject-append-after-close',
+		'time-index-authenticated-seek-first-equal-frame',
+		'time-index-rejects-recorded-sequence-order',
+		'time-index-rejects-wall-utc-domain',
+		'time-index-tampered-checkpoint-hmac-fails-closed',
+		'time-index-digest-only-seek-not-authenticated',
+		'time-index-digest-only-tamper-fails-closed',
+		'time-index-encode-undersized-dst-atomic',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'robotics-replay'

@@ -48,7 +48,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `robotics.localization` | `PoseEstimate`, `LocalizationStatus`, `QualityReport`, `Localizer` |
 | `robotics.world` | `EntityRef`, `WorldFact`, `WorldEstimate`, `ObservationSet`, `WorldSnapshot`, `WorldModel` |
 | `robotics.tasks` | `TaskState`, `TaskReport`, `TaskCoordinator` |
-| `robotics.replay` | `Recording`, `ReplayCursor`, `ReplayReport` |
+| `robotics.replay` | `Recording`, `ReplayCursor`, `ReplayReport`, `ReplayTimeIndex` |
 | `robotics.dataset` | `EpisodeSample`, `Episode`, `DatasetManifest`, `SplitAssignment`, `SplitSummary`, `Dataset` |
 | `robotics.eval` | `ScenarioEntry`, `ScenarioSet`, `ScenarioOutcome`, `MetricSummary`, `EvaluationReport` |
 | `robotics.safety` | `SafetyStatus`, `SafetyDiagnostic`, `SafetyDecision`, `SafetyObserver` |

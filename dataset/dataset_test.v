@@ -930,3 +930,380 @@ fn test_dataset_concurrent_spawn_access() ! {
 	}
 	verify_no_leakage(&final_sp)!
 }
+
+fn oracle_sort_group_buckets_stable(mut a []GroupBucket) {
+	// Simple O(G^2) stable insertion sort reference oracle over compare_in_domain + group_id.
+	for i := 1; i < a.len; i++ {
+		val := a[i]
+		mut j := i - 1
+		for j >= 0 {
+			cmp := a[j].earliest.compare_in_domain(val.earliest) or {
+				errors.destroy_error(err)
+				0
+			}
+			gt := if cmp != 0 { cmp > 0 } else { a[j].group_id > val.group_id }
+			if !gt {
+				break
+			}
+			a[j + 1] = a[j]
+			j--
+		}
+		a[j + 1] = val
+	}
+}
+
+fn assert_group_sort_matches_oracle(input []GroupBucket) {
+	n := input.len
+	mut got := []GroupBucket{len: n, cap: n}
+	mut exp := []GroupBucket{len: n, cap: n}
+	unsafe {
+		got.flags.set(.noslices)
+		exp.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			got.free()
+			exp.free()
+		}
+	}
+	for i := 0; i < n; i++ {
+		got[i] = input[i]
+		exp[i] = input[i]
+	}
+	sort_group_buckets_stable(mut got)
+	oracle_sort_group_buckets_stable(mut exp)
+	assert got.len == exp.len
+	for i := 0; i < n; i++ {
+		assert got[i].orig_idx == exp[i].orig_idx
+		assert got[i].group_id == exp[i].group_id
+	}
+}
+
+fn run_ad85_pattern_case(sz int, mode int, label_pool []string, seed u64) !u64 {
+	mut arr := []GroupBucket{len: sz, cap: if sz > 0 { sz } else { 1 }}
+	unsafe { arr.flags.set(.noslices) }
+	defer {
+		unsafe { arr.free() }
+	}
+	mut rng := seed
+	for i := 0; i < sz; i++ {
+		mut ts := u64(i + 1) * 100
+		mut gid := label_pool[i % label_pool.len]
+		if mode == 1 {
+			ts = u64(sz - i) * 100
+		} else if mode == 2 {
+			ts = u64(i + 1) * 100
+			if i % 20 == 7 && i > 2 {
+				ts = u64(i - 2) * 100
+			}
+		} else if mode == 3 {
+			rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+			ts = (rng % u64(23)) * 100 + 100
+			gid = label_pool[int((rng >> 16) % u64(label_pool.len))]
+		} else if mode == 4 {
+			ts = u64(5000)
+			gid = label_pool[(sz - 1 - i) % 8]
+		}
+		arr[i] = GroupBucket{
+			group_id: gid
+			earliest: provenance.from_device_clock(7, ts)!
+			orig_idx: i
+		}
+	}
+	assert_group_sort_matches_oracle(arr)
+	return rng
+}
+
+fn add_ad85_test_episode(mut ds Dataset, idx int, frame spatial.FrameId) ! {
+	eid := make_ds_indexed_id('ep-a-', idx)
+	gid := make_ds_indexed_id('g-', idx / 2)
+	defer {
+		unsafe {
+			eid.free()
+			gid.free()
+		}
+	}
+	mut ep := &Episode{}
+	defer {
+		ep.destroy()
+		unsafe { free(ep) }
+	}
+	ep_v := make_ep_for_split_test(eid, gid, frame, u64(1000 + idx * 50))!
+	unsafe {
+		*ep = ep_v
+	}
+	ds.add_episode(ep)!
+}
+
+fn assert_ad85_assignment_pair_equal(sum_s &SplitSummary, idx_s int, sum_r &SplitSummary, idx_r int) ! {
+	mut a := sum_s.assignment_at(idx_s)!
+	defer {
+		a.destroy()
+	}
+	mut b := sum_r.assignment_at(idx_r)!
+	defer {
+		b.destroy()
+	}
+	assert a.episode_id() == b.episode_id()
+	assert a.group_id() == b.group_id()
+	assert a.split() == b.split()
+}
+
+fn test_ad85_natural_run_merge_differential_oracle_and_stability() ! {
+	// 1. Descending run with duplicate (earliest, group_id) keys must preserve original relative order.
+	t10 := provenance.from_device_clock(7, 1000)!
+	t20 := provenance.from_device_clock(7, 2000)!
+	t30 := provenance.from_device_clock(7, 3000)!
+	mut dup_desc := [
+		GroupBucket{
+			group_id: 'g-c'
+			earliest: t30
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'g-b'
+			earliest: t20
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'g-b'
+			earliest: t20
+			orig_idx: 2
+		},
+		GroupBucket{
+			group_id: 'g-b'
+			earliest: t20
+			orig_idx: 3
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t10
+			orig_idx: 4
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t10
+			orig_idx: 5
+		},
+	]
+	defer {
+		unsafe { dup_desc.free() }
+	}
+	assert_group_sort_matches_oracle(dup_desc)
+
+	// 2. Wall UTC domain including pre-1970 negative unix seconds and sub-second nanosecond tie-breaks.
+	w_neg := provenance.from_wall(clock.new_timestamp(-100, 900_000_000, 0, .utc_z, 9,
+		.system_utc)!)!
+	w_neg2 := provenance.from_wall(clock.new_timestamp(-100, 100_000_000, 0, .utc_z, 9,
+		.system_utc)!)!
+	w_zero := provenance.from_wall(clock.new_timestamp(0, 0, 0, .utc_z, 9, .system_utc)!)!
+	w_pos := provenance.from_wall(clock.new_timestamp(1700000000, 500, 0, .utc_z, 9, .system_utc)!)!
+	mut wall_cases := [
+		GroupBucket{
+			group_id: 'w-3'
+			earliest: w_pos
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'w-2'
+			earliest: w_zero
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'w-1'
+			earliest: w_neg
+			orig_idx: 2
+		},
+		GroupBucket{
+			group_id: 'w-0'
+			earliest: w_neg2
+			orig_idx: 3
+		},
+		GroupBucket{
+			group_id: 'w-1'
+			earliest: w_neg
+			orig_idx: 4
+		},
+	]
+	defer {
+		unsafe { wall_cases.free() }
+	}
+	assert_group_sort_matches_oracle(wall_cases)
+
+	// 3. Multi-size / multi-pattern differential oracle (sorted, reversed, nearly95, random, heavy ties).
+	mut label_pool := []string{cap: 64}
+	unsafe { label_pool.flags.set(.noslices) }
+	for k := 0; k < 64; k++ {
+		label_pool << make_ds_indexed_id('grp-', k)
+	}
+	defer {
+		unsafe { label_pool.free() }
+	}
+	mut sizes := [0, 1, 2, 15, 16, 17, 31, 32, 33, 65, 257]
+	defer {
+		unsafe { sizes.free() }
+	}
+	mut rng := u64(0x9e3779b97f4a7c15)
+	for sz in sizes {
+		for mode := 0; mode < 5; mode++ {
+			rng = run_ad85_pattern_case(sz, mode, label_pool, rng)!
+		}
+	}
+
+	// 4. End-to-end assign_splits(.chronological_group_cut) parity across sorted, reversed, and scrambled orders.
+	frame := spatial.new_frame_id('cam_front')!
+	mut man := &DatasetManifest{}
+	defer {
+		man.destroy()
+		unsafe { free(man) }
+	}
+	man_v := make_test_manifest(.public_data, .internal_only, false, false)!
+	unsafe {
+		*man = man_v
+	}
+	rule := SplitRule{
+		strategy:       .chronological_group_cut
+		seed:           11
+		train_bps:      6000
+		validation_bps: 2000
+		test_bps:       2000
+	}
+	mut ds_sorted := new_dataset(DatasetConfig{
+		max_episodes:            128
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         3
+	}, man)!
+	defer {
+		ds_sorted.destroy()
+	}
+	mut ds_rev := new_dataset(DatasetConfig{
+		max_episodes:            128
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         3
+	}, man)!
+	defer {
+		ds_rev.destroy()
+	}
+	for i := 0; i < 40; i++ {
+		add_ad85_test_episode(mut ds_sorted, i, frame)!
+		add_ad85_test_episode(mut ds_rev, 39 - i, frame)!
+	}
+	mut sum_s := ds_sorted.assign_splits(rule)!
+	defer {
+		sum_s.destroy()
+	}
+	mut sum_r := ds_rev.assign_splits(rule)!
+	defer {
+		sum_r.destroy()
+	}
+	verify_no_leakage(&sum_s)!
+	verify_no_leakage(&sum_r)!
+	assert sum_s.train_count() == sum_r.train_count()
+	assert sum_s.validation_count() == sum_r.validation_count()
+	assert sum_s.test_count() == sum_r.test_count()
+	// Every episode gets the exact same split regardless of ingestion order.
+	for i := 0; i < sum_s.assignment_count(); i++ {
+		assert_ad85_assignment_pair_equal(&sum_s, i, &sum_r, sum_r.assignment_count() - 1 - i)!
+	}
+
+	// 5. Genuinely scrambled, interleaved multi-episode group ingestion verified against independent oracle.
+	//    Groups: g-early (earliest 100), g-mid (earliest 200), g-late (earliest 300), g-last (earliest 400).
+	//    Episodes are ingested scrambled with late episodes of g-early arriving after early episodes of g-last.
+	mut ds_scram := new_dataset(DatasetConfig{
+		max_episodes:            32
+		max_samples_per_episode: 4
+		clock_domain:            .external_device
+		clock_domain_id:         3
+	}, man)!
+	defer {
+		ds_scram.destroy()
+	}
+	mut scram_eids := ['e-last-2', 'e-mid-2', 'e-early-2', 'e-late-1', 'e-early-1', 'e-last-1',
+		'e-mid-1', 'e-late-2']
+	mut scram_gids := ['g-last', 'g-mid', 'g-early', 'g-late', 'g-early', 'g-last', 'g-mid', 'g-late']
+	mut scram_ts := [u64(450), u64(250), u64(150), u64(300), u64(100), u64(400), u64(200), u64(350)]
+	defer {
+		unsafe {
+			(&array(&scram_eids)).free()
+			(&array(&scram_gids)).free()
+			scram_ts.free()
+		}
+	}
+	for i := 0; i < scram_eids.len; i++ {
+		mut ep_sc := &Episode{}
+		ep_sc_v := make_ep_for_split_test(scram_eids[i], scram_gids[i], frame, scram_ts[i])!
+		unsafe {
+			*ep_sc = ep_sc_v
+		}
+		ds_scram.add_episode(ep_sc)!
+		ep_sc.destroy()
+		unsafe { free(ep_sc) }
+	}
+	// 4 groups sorted by earliest -> [g-early(0bps), g-mid(2500bps), g-late(5000bps), g-last(7500bps)].
+	// With train=5000, val=2500, test=2500: g-early/g-mid -> train, g-late -> validation, g-last -> test.
+	mut sum_sc := ds_scram.assign_splits(SplitRule{
+		strategy:       .chronological_group_cut
+		seed:           19
+		train_bps:      5000
+		validation_bps: 2500
+		test_bps:       2500
+	})!
+	defer {
+		sum_sc.destroy()
+	}
+	verify_no_leakage(&sum_sc)!
+	assert sum_sc.train_count() == 4
+	assert sum_sc.validation_count() == 2
+	assert sum_sc.test_count() == 2
+	for i := 0; i < sum_sc.assignment_count(); i++ {
+		assert_ad85_scrambled_expected(&sum_sc, i)!
+	}
+
+	// 6. Mixed-domain fallback comparator forms a strict total order (Adv-N2).
+	t_d1_hi := provenance.from_device_clock(1, 200)!
+	t_d2_lo := provenance.from_device_clock(2, 100)!
+	t_d1_lo := provenance.from_device_clock(1, 100)!
+	mut mixed := [
+		GroupBucket{
+			group_id: 'a'
+			earliest: t_d1_hi
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'b'
+			earliest: t_d2_lo
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'c'
+			earliest: t_d1_lo
+			orig_idx: 2
+		},
+	]
+	defer {
+		unsafe { mixed.free() }
+	}
+	sort_group_buckets_stable(mut mixed)
+	// Domain 1 precedes Domain 2; within Domain 1, 100 precedes 200 -> [c, a, b].
+	assert mixed[0].group_id == 'c'
+	assert mixed[1].group_id == 'a'
+	assert mixed[2].group_id == 'b'
+}
+
+fn assert_ad85_scrambled_expected(sum &SplitSummary, idx int) ! {
+	mut a := sum.assignment_at(idx)!
+	defer {
+		a.destroy()
+	}
+	gid := a.group_id()
+	expected := if gid == 'g-early' || gid == 'g-mid' {
+		aieval.DatasetSplit.train
+	} else if gid == 'g-late' {
+		aieval.DatasetSplit.validation
+	} else {
+		aieval.DatasetSplit.test
+	}
+	assert a.split() == expected
+}

@@ -143,6 +143,13 @@ predicates.
   payload byte under `.hmac_sha256_authenticated` fails closed with
   `err_auth_failed` without advancing cursor position or returning EOF;
   `produces_physical_effects() == false`.
+- **Authenticated Sparse Time Index Parity Law:** on `.observed_time_monotonic`
+  recordings over monotonic clock domains, `Recording.seek_time` using a
+  verified `ReplayTimeIndex` (in-memory or `RTX1`-round-tripped) positions the
+  cursor at the first frame with `observed_at >= target_ns` and yields identical
+  `SensorFrame` sequences, `VirtualClock` time (`now_ns` and `wall_now`), and
+  `ReplayReport` counters/flags as sequential replay from offset 0 across
+  duplicate-timestamp clusters, sequence gaps, and time gaps.
 
 ## 13. `robotics.dataset`
 

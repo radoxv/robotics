@@ -14,6 +14,7 @@ import os
 import robotics
 import simulation
 import storage.journal
+import sync.stdatomic
 import time
 
 fn make_test_auth_key() []u8 {
@@ -1113,6 +1114,1142 @@ fn test_replay_legacy_rpf1_high_bit_recovery_canonical_zeros_and_scan_validation
 		assert false, 'control-byte source_id must fail upfront in scan_recovered_journal'
 	} else {
 		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+}
+
+fn ad84_make_indexed_sensor_id(prefix string, idx int) string {
+	mut digits := [u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0]!
+	mut n := idx
+	mut dlen := 0
+	if n == 0 {
+		digits[0] = u8(`0`)
+		dlen = 1
+	} else {
+		for n > 0 && dlen < 10 {
+			digits[dlen] = u8(`0` + (n % 10))
+			n /= 10
+			dlen++
+		}
+	}
+	total := prefix.len + dlen
+	mut out := []u8{len: total, cap: total}
+	unsafe { out.flags.set(.noslices) }
+	defer {
+		unsafe { out.free() }
+	}
+	for i := 0; i < prefix.len; i++ {
+		out[i] = prefix[i]
+	}
+	for i := 0; i < dlen; i++ {
+		out[prefix.len + i] = digits[dlen - 1 - i]
+	}
+	return out.bytestr()
+}
+
+fn ad84_append_frame(mut rec Recording, ctx &bctx.Context, dom_id u64, idx int, obs_ns u64, seq u64) ! {
+	sid := ad84_make_indexed_sensor_id('s-', idx)
+	defer {
+		unsafe { sid.free() }
+	}
+	mut pay := [u8(idx & 0xff), u8((idx >> 8) & 0xff), u8(seq & 0xff), u8(0x5a)]
+	defer {
+		unsafe { pay.free() }
+	}
+	mut sf := make_test_frame(sid, dom_id, obs_ns, seq, pay)!
+	defer {
+		sf.destroy()
+	}
+	_ = rec.append(ctx, &sf)!
+}
+
+fn ad84_assert_reports_equal(a &ReplayReport, b &ReplayReport) {
+	assert a.is_valid() == b.is_valid()
+	assert a.frames_replayed() == b.frames_replayed()
+	assert a.sequence_gaps() == b.sequence_gaps()
+	assert a.time_gaps() == b.time_gaps()
+	assert a.max_gap_ns() == b.max_gap_ns()
+	assert a.divergences() == b.divergences()
+	assert a.is_authenticated() == b.is_authenticated()
+	assert a.is_digest_verified() == b.is_digest_verified()
+	assert a.recording_digest().equal(b.recording_digest())
+}
+
+fn ad84_oracle_seek_and_compare(mut rec Recording, idx &ReplayTimeIndex, vc_cfg simulation.VirtualClockConfig, target_ns u64, expect_auth bool) ! {
+	ctx := bctx.background()
+	// 1. Reference sequential replay from offset 0 up to first frame with obs_ns >= target_ns.
+	mut ref_cur := rec.open_cursor(0, vc_cfg)!
+	defer {
+		ref_cur.destroy()
+	}
+	mut ref_pos := 0
+	mut ref_has_first := false
+	mut ref_first := robotics.SensorFrame{}
+	defer {
+		ref_first.destroy()
+	}
+	for {
+		pos_before := ref_cur.position()
+		mut sf, got := ref_cur.next(&ctx, mut rec)!
+		if !got {
+			sf.destroy()
+			ref_pos = pos_before
+			break
+		}
+		obs := sf.observed_at().monotonic_ns() or { u64(0) }
+		if obs >= target_ns {
+			ref_pos = pos_before
+			ref_has_first = true
+			ref_first = sf
+			break
+		}
+		sf.destroy()
+	}
+
+	// 2. Indexed seek_time(target_ns).
+	mut got_cur := rec.seek_time(&ctx, idx, target_ns)!
+	defer {
+		got_cur.destroy()
+	}
+	assert got_cur.position() == ref_pos
+
+	// Compare first yielded frame + virtual clock + remaining suffix + final ReplayReport.
+	if ref_has_first {
+		mut got_first, got_ok := got_cur.next(&ctx, mut rec)!
+		defer {
+			got_first.destroy()
+		}
+		assert got_ok
+		assert got_first.sensor_id() == ref_first.sensor_id()
+		assert got_first.sequence() == ref_first.sequence()
+		assert got_first.payload_digest().equal(ref_first.payload_digest())
+		assert got_first.observed_at().same_domain(ref_first.observed_at())
+		assert (got_first.observed_at().monotonic_ns() or { u64(0) }) == (ref_first.observed_at().monotonic_ns() or {
+			u64(0)
+		})
+		assert got_cur.virtual_now_ns() == ref_cur.virtual_now_ns()
+		assert wall_timestamp_equal(got_cur.vclock.wall_now()!, ref_cur.vclock.wall_now()!)
+		mut pre_ref := ref_cur.report()!
+		defer {
+			pre_ref.destroy()
+		}
+		mut pre_got := got_cur.report()!
+		defer {
+			pre_got.destroy()
+		}
+		ad84_assert_reports_equal(&pre_got, &pre_ref)
+		assert pre_got.is_authenticated() == expect_auth
+		assert pre_got.is_digest_verified()
+
+		// Replay entire remaining suffix frame-by-frame to EOF.
+		for {
+			mut r_sf, r_ok := ref_cur.next(&ctx, mut rec)!
+			mut g_sf, g_ok := got_cur.next(&ctx, mut rec)!
+			assert g_ok == r_ok
+			if !r_ok {
+				r_sf.destroy()
+				g_sf.destroy()
+				break
+			}
+			assert g_sf.sensor_id() == r_sf.sensor_id()
+			assert g_sf.sequence() == r_sf.sequence()
+			assert g_sf.payload_digest().equal(r_sf.payload_digest())
+			assert (g_sf.observed_at().monotonic_ns() or { u64(0) }) == (r_sf.observed_at().monotonic_ns() or {
+				u64(0)
+			})
+			assert got_cur.virtual_now_ns() == ref_cur.virtual_now_ns()
+			r_sf.destroy()
+			g_sf.destroy()
+		}
+	} else {
+		// EOF case: seeked cursor is already at snapshot_len.
+		assert got_cur.virtual_now_ns() == ref_cur.virtual_now_ns()
+		assert wall_timestamp_equal(got_cur.vclock.wall_now()!, ref_cur.vclock.wall_now()!)
+		mut g_eof, g_ok := got_cur.next(&ctx, mut rec)!
+		g_eof.destroy()
+		assert !g_ok
+	}
+
+	mut end_ref := ref_cur.report()!
+	defer {
+		end_ref.destroy()
+	}
+	mut end_got := got_cur.report()!
+	defer {
+		end_got.destroy()
+	}
+	ad84_assert_reports_equal(&end_got, &end_ref)
+	assert end_got.is_authenticated() == expect_auth
+	assert end_got.is_digest_verified()
+}
+
+fn test_ad84_time_index_seek_differential_oracle() ! {
+	assert !produces_physical_effects()
+	ctx := bctx.background()
+	mut auth_key := make_test_auth_key()
+	defer {
+		unsafe { auth_key.free() }
+	}
+	// Monotonic timestamps with duplicate clusters spanning checkpoint boundaries + time gaps + seq gaps.
+	mut timestamps := [
+		u64(100_000_000),
+		u64(200_000_000),
+		u64(500_000_000),
+		u64(500_000_000),
+		u64(500_000_000),
+		u64(500_000_000),
+		u64(500_000_000),
+		u64(900_000_000),
+		u64(1_600_000_000),
+		u64(1_700_000_000),
+		u64(1_700_000_000),
+		u64(2_400_000_000),
+		u64(2_500_000_000),
+		u64(3_300_000_000),
+		u64(3_300_000_000),
+		u64(3_300_000_000),
+		u64(4_000_000_000),
+		u64(4_800_000_000),
+	]
+	defer {
+		unsafe { timestamps.free() }
+	}
+	mut seqs := [
+		u64(1),
+		u64(2),
+		u64(3),
+		u64(5),
+		u64(6),
+		u64(7),
+		u64(10),
+		u64(11),
+		u64(12),
+		u64(15),
+		u64(16),
+		u64(17),
+		u64(18),
+		u64(25),
+		u64(26),
+		u64(27),
+		u64(28),
+		u64(30),
+	]
+	defer {
+		unsafe { seqs.free() }
+	}
+	// Tight max_advance_ns (900ms < total 4.8s span) AND initial_mono_ns = 150ms (> frame 0)
+	// proves checkpoint VirtualClock restoration honors both initial_mono_ns and per-step ceiling.
+	wall := clock.from_v_time(time.unix(1700000000), .manual)!
+	vc_cfg := simulation.VirtualClockConfig{
+		initial_wall:     wall
+		initial_mono_ns:  150_000_000
+		max_advance_ns:   900_000_000
+		wall_skew_policy: .forbid_wall_jumps
+	}
+	mut targets := [
+		u64(0),
+		u64(50_000_000),
+		u64(100_000_000),
+		u64(199_999_999),
+		u64(200_000_000),
+		u64(499_999_999),
+		u64(500_000_000),
+		u64(500_000_001),
+		u64(900_000_000),
+		u64(1_600_000_000),
+		u64(1_700_000_000),
+		u64(2_400_000_000),
+		u64(3_300_000_000),
+		u64(4_000_000_000),
+		u64(4_800_000_000),
+		u64(4_800_000_001),
+		max_u64,
+	]
+	defer {
+		unsafe { targets.free() }
+	}
+	mut strides := [1, 3, 4, 7, 18, 64]
+	defer {
+		unsafe { strides.free() }
+	}
+
+	for mode_i := 0; mode_i < 2; mode_i++ {
+		is_auth := mode_i == 0
+		auth_mode := if is_auth {
+			AuthMode.hmac_sha256_authenticated
+		} else {
+			AuthMode.unauthenticated_digest_only
+		}
+		cfg := RecordingConfig{
+			recording_id:      'rec-ad84-oracle'
+			schema_version:    schema.SchemaVersion{
+				major: 1
+				minor: 2
+				patch: 0
+			}
+			clock_domain:      .external_device
+			clock_domain_id:   7
+			order:             .observed_time_monotonic
+			auth_mode:         auth_mode
+			max_frames:        64
+			max_payload_bytes: 256
+			max_journal_bytes: 131072
+			durability:        .memory_only
+			max_gap:           500 * time.millisecond
+		}
+		mut rec := open_recording_memory(cfg, if is_auth { auth_key } else { []u8{} })!
+		for i := 0; i < timestamps.len; i++ {
+			ad84_append_frame(mut rec, &ctx, 7, i, timestamps[i], seqs[i])!
+		}
+		for st in strides {
+			mut idx := rec.build_time_index(&ctx, TimeIndexConfig{
+				stride:          st
+				max_checkpoints: 64
+			}, vc_cfg)!
+			assert idx.is_valid()
+			assert idx.stride() == st
+			assert idx.snapshot_len() == timestamps.len
+			assert idx.is_authenticated() == is_auth
+			assert idx.recording_digest().equal(rec.digest())
+			rec.verify_time_index(&idx)!
+			for tgt in targets {
+				ad84_oracle_seek_and_compare(mut rec, &idx, vc_cfg, tgt, is_auth)!
+			}
+			// Re-seek existing cursor forward and backward (including duplicate timestamp cluster).
+			mut cur := rec.open_cursor(0, vc_cfg)!
+			cur.seek_time(&ctx, mut rec, &idx, u64(3_300_000_000))!
+			assert cur.position() == 13
+			cur.seek_time(&ctx, mut rec, &idx, u64(500_000_000))!
+			assert cur.position() == 2
+			cur.destroy()
+			idx.destroy()
+			idx.destroy() // idempotent destroy
+		}
+		rec.destroy()
+	}
+}
+
+fn ad84_tamper_and_expect_fail(mut rec Recording, raw []u8, flip_offset int, expected_code int) ! {
+	ctx := bctx.background()
+	mut mutated := clone_bytes_noslices(raw)
+	defer {
+		unsafe { mutated.free() }
+	}
+	mutated[flip_offset] = u8(mutated[flip_offset] ^ 0x01)
+	if mut dec := decode_time_index(mutated, 64) {
+		defer {
+			dec.destroy()
+		}
+		if _ := rec.verify_time_index(&dec) {
+			assert false, 'verify_time_index must reject tampered index'
+		} else {
+			assert errors.code_of(err) == expected_code
+			errors.destroy_error(err)
+		}
+		if mut c := rec.seek_time(&ctx, &dec, u64(500_000_000)) {
+			c.destroy()
+			assert false, 'seek_time must reject tampered index'
+		} else {
+			assert errors.code_of(err) == expected_code
+			errors.destroy_error(err)
+		}
+	} else {
+		// Structural tampering caught upfront by decode_time_index fails closed with err_corrupt_recording.
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+}
+
+fn test_ad84_time_index_fail_closed_and_tamper() ! {
+	ctx := bctx.background()
+	vc_cfg := make_test_vclock_cfg(0)!
+	mut key1 := make_test_auth_key()
+	mut key2 := make_test_auth_key()
+	key2[0] = u8(key2[0] ^ 0xff)
+	defer {
+		unsafe {
+			key1.free()
+			key2.free()
+		}
+	}
+
+	// 1. Zero-value TimeIndexConfig fails closed.
+	if _ := (TimeIndexConfig{}).validate() {
+		assert false, 'zero TimeIndexConfig must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 2. .recorded_sequence fails closed with err_order_violation.
+	seq_cfg := RecordingConfig{
+		recording_id:      'rec-seq-only'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .recorded_sequence
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        16
+		max_payload_bytes: 128
+		max_journal_bytes: 32768
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut rec_seq := open_recording_memory(seq_cfg, key1)!
+	defer {
+		rec_seq.destroy()
+	}
+	ad84_append_frame(mut rec_seq, &ctx, 7, 0, 1000, 1)!
+	if mut bad_idx := rec_seq.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)
+	{
+		bad_idx.destroy()
+		assert false, 'recorded_sequence must reject build_time_index'
+	} else {
+		assert errors.code_of(err) == err_order_violation
+		errors.destroy_error(err)
+	}
+
+	// 3. .wall_utc fails closed with err_clock_domain_mismatch.
+	wall_cfg := RecordingConfig{
+		recording_id:      'rec-wall-only'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .wall_utc
+		clock_domain_id:   0
+		order:             .observed_time_monotonic
+		auth_mode:         .unauthenticated_digest_only
+		max_frames:        16
+		max_payload_bytes: 128
+		max_journal_bytes: 32768
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut rec_wall := open_recording_memory(wall_cfg, []u8{})!
+	defer {
+		rec_wall.destroy()
+	}
+	if mut bad_w := rec_wall.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)
+	{
+		bad_w.destroy()
+		assert false, 'wall_utc must reject build_time_index'
+	} else {
+		assert errors.code_of(err) == err_clock_domain_mismatch
+		errors.destroy_error(err)
+	}
+
+	// 4. File-backed authenticated recording: encode_into / decode_time_index round-trip,
+	//    undersized buffer atomicity, wrong key, checkpoint tamper, pivot tamper, and stale-after-append.
+	jpath := make_test_temp_journal_path('robotics_replay_ad84_auth')
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	auth_cfg := RecordingConfig{
+		recording_id:      'rec-ad84-file'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+			minor: 0
+			patch: 0
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        64
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .fsync_full
+		max_gap:           500 * time.millisecond
+	}
+	mut r1 := open_recording_file(jpath, auth_cfg, key1)!
+	// Empty recording time index works and returns EOF cursor.
+	mut empty_idx := r1.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)!
+	assert empty_idx.checkpoint_count() == 0
+	mut empty_cur := r1.seek_time(&ctx, &empty_idx, 1000)!
+	assert empty_cur.position() == 0
+	mut ef, eg := empty_cur.next(&ctx, mut r1)!
+	ef.destroy()
+	assert !eg
+	empty_cur.destroy()
+	empty_idx.destroy()
+
+	for i := 0; i < 20; i++ {
+		ad84_append_frame(mut r1, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+	}
+	// Exceeding max_checkpoints fails closed with err_limit_exceeded.
+	if mut lim_idx := r1.build_time_index(&ctx, TimeIndexConfig{
+		stride:          2
+		max_checkpoints: 4
+	}, vc_cfg)
+	{
+		lim_idx.destroy()
+		assert false, 'exceeding max_checkpoints must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	mut idx1 := r1.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)!
+	defer {
+		idx1.destroy()
+	}
+	need := idx1.encoded_size()
+	assert need > time_index_header_fixed_bytes
+
+	// Undersized encode_into fails with err_buffer_too_small and leaves dst untouched.
+	mut small := []u8{len: 16, cap: 16, init: u8(0x7e)}
+	defer {
+		unsafe { small.free() }
+	}
+	if _ := idx1.encode_into(mut small) {
+		assert false, 'undersized encode_into must fail'
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	for b in small {
+		assert b == u8(0x7e)
+	}
+
+	mut wire := []u8{len: need, cap: need}
+	unsafe { wire.flags.set(.noslices) }
+	defer {
+		unsafe { wire.free() }
+	}
+	written := idx1.encode_into(mut wire)!
+	assert written == need
+	r1.close()!
+	r1.destroy()
+
+	// Reopen with same key -> decoded index verifies and seeks accurately.
+	mut r2 := open_recording_file(jpath, auth_cfg, key1)!
+	defer {
+		r2.destroy()
+	}
+	mut dec_ok := decode_time_index(wire, 16)!
+	defer {
+		dec_ok.destroy()
+	}
+	r2.verify_time_index(&dec_ok)!
+	ad84_oracle_seek_and_compare(mut r2, &dec_ok, vc_cfg, u64(1_100_000_000), true)!
+
+	// Tamper header tag (last byte of header) and checkpoint payload/tag -> err_auth_failed.
+	hdr_len := time_index_header_fixed_bytes + auth_cfg.recording_id.len
+	ad84_tamper_and_expect_fail(mut r2, wire, hdr_len - 1, err_auth_failed)!
+	// Tamper a middle checkpoint's seq_gaps_val (inside binary-search pivot checkpoint 2) -> err_auth_failed.
+	chk2_seq_gaps_off := hdr_len + 2 * time_index_checkpoint_bytes + 28
+	ad84_tamper_and_expect_fail(mut r2, wire, chk2_seq_gaps_off, err_auth_failed)!
+	// Tamper last checkpoint's tag -> err_auth_failed.
+	ad84_tamper_and_expect_fail(mut r2, wire, wire.len - 1, err_auth_failed)!
+
+	// Atomic ReplayCursor.seek_time failure leaves existing cursor state intact.
+	mut keep_cur := r2.open_cursor(0, vc_cfg)!
+	defer {
+		keep_cur.destroy()
+	}
+	mut first_f, first_g := keep_cur.next(&ctx, mut r2)!
+	first_f.destroy()
+	assert first_g
+	assert keep_cur.position() == 1
+	pos_before_fail := keep_cur.position()
+	vnow_before_fail := keep_cur.virtual_now_ns()
+	mut bad_wire := clone_bytes_noslices(wire)
+	defer {
+		unsafe { bad_wire.free() }
+	}
+	bad_wire[chk2_seq_gaps_off] = u8(bad_wire[chk2_seq_gaps_off] ^ 0x01)
+	mut bad_dec := decode_time_index(bad_wire, 16)!
+	defer {
+		bad_dec.destroy()
+	}
+	if _ := keep_cur.seek_time(&ctx, mut r2, &bad_dec, u64(1_100_000_000)) {
+		assert false, 'cursor.seek_time with tampered index must fail'
+	} else {
+		assert errors.code_of(err) == err_auth_failed
+		errors.destroy_error(err)
+	}
+	assert keep_cur.position() == pos_before_fail
+	assert keep_cur.virtual_now_ns() == vnow_before_fail
+
+	// Reopen with WRONG auth_key -> err_auth_failed on verify_time_index and seek_time.
+	mut r_wrong := open_recording_file(jpath, auth_cfg, key2)!
+	defer {
+		r_wrong.destroy()
+	}
+	if mut cw := r_wrong.seek_time(&ctx, &dec_ok, u64(500_000_000)) {
+		cw.destroy()
+		assert false, 'wrong key must reject seek_time'
+	} else {
+		assert errors.code_of(err) == err_auth_failed
+		errors.destroy_error(err)
+	}
+
+	// Appending after build_time_index invalidates stale index fail-closed.
+	ad84_append_frame(mut r2, &ctx, 7, 20, u64(2_100_000_000), u64(21))!
+	if mut cs := r2.seek_time(&ctx, &dec_ok, u64(500_000_000)) {
+		cs.destroy()
+		assert false, 'stale time index after append must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// 5. Digest-only tamper fails closed with err_corrupt_recording and never claims authenticated.
+	dig_cfg := RecordingConfig{
+		...auth_cfg
+		recording_id: 'rec-ad84-dig'
+		auth_mode:    .unauthenticated_digest_only
+		durability:   .memory_only
+	}
+	mut r_dig := open_recording_memory(dig_cfg, []u8{})!
+	defer {
+		r_dig.destroy()
+	}
+	for i := 0; i < 12; i++ {
+		ad84_append_frame(mut r_dig, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+	}
+	mut dig_idx := r_dig.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)!
+	defer {
+		dig_idx.destroy()
+	}
+	assert !dig_idx.is_authenticated()
+	dneed := dig_idx.encoded_size()
+	mut dwire := []u8{len: dneed, cap: dneed}
+	unsafe { dwire.flags.set(.noslices) }
+	defer {
+		unsafe { dwire.free() }
+	}
+	_ = dig_idx.encode_into(mut dwire)!
+	dhdr_len := time_index_header_fixed_bytes + dig_cfg.recording_id.len
+	ad84_tamper_and_expect_fail(mut r_dig, dwire, dhdr_len + time_index_checkpoint_bytes + 28,
+		err_corrupt_recording)!
+}
+
+struct Ad84ConcurrentStats {
+mut:
+	completed u64
+	errs      u64
+}
+
+fn ad84_seek_worker(rec_ptr &Recording, idx_ptr &ReplayTimeIndex, stats_ptr &Ad84ConcurrentStats, worker_id int) {
+	mut rec := unsafe { &Recording(rec_ptr) }
+	mut st := unsafe { &Ad84ConcurrentStats(stats_ptr) }
+	ctx := bctx.background()
+	for i := 0; i < 20; i++ {
+		want_idx := (worker_id * 7 + i * 3) % 32
+		tgt := u64(want_idx + 1) * 100_000_000
+		if mut cur := rec.seek_time(&ctx, idx_ptr, tgt) {
+			if cur.position() != want_idx {
+				stdatomic.add_u64(&st.errs, 1)
+			} else if mut sf, got := cur.next(&ctx, mut rec) {
+				if !got || sf.sequence() != u64(want_idx + 1) {
+					stdatomic.add_u64(&st.errs, 1)
+				} else {
+					stdatomic.add_u64(&st.completed, 1)
+				}
+				sf.destroy()
+			} else {
+				errors.destroy_error(err)
+				stdatomic.add_u64(&st.errs, 1)
+			}
+			cur.destroy()
+		} else {
+			errors.destroy_error(err)
+			stdatomic.add_u64(&st.errs, 1)
+		}
+	}
+}
+
+fn test_ad84_time_index_concurrent_seek_tsan() ! {
+	ctx := bctx.background()
+	mut key := make_test_auth_key()
+	defer {
+		unsafe { key.free() }
+	}
+	vc_cfg := make_test_vclock_cfg(0)!
+	cfg := RecordingConfig{
+		recording_id:      'rec-ad84-tsan'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        64
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut rec := &Recording{}
+	defer {
+		rec.destroy()
+		unsafe { free(rec) }
+	}
+	rec_v := open_recording_memory(cfg, key)!
+	unsafe {
+		*rec = rec_v
+	}
+	for i := 0; i < 32; i++ {
+		ad84_append_frame(mut rec, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+	}
+	mut idx := &ReplayTimeIndex{}
+	defer {
+		idx.destroy()
+		unsafe { free(idx) }
+	}
+	idx_v := rec.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)!
+	unsafe {
+		*idx = idx_v
+	}
+	mut stats := &Ad84ConcurrentStats{}
+	defer {
+		unsafe { free(stats) }
+	}
+	t1 := spawn ad84_seek_worker(rec, idx, stats, 1)
+	t2 := spawn ad84_seek_worker(rec, idx, stats, 2)
+	t3 := spawn ad84_seek_worker(rec, idx, stats, 3)
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	assert stdatomic.load_u64(&stats.errs) == 0
+	assert stdatomic.load_u64(&stats.completed) == 60
+	rec.verify_time_index(idx)!
+}
+
+fn ad84_append_var_frame(mut rec Recording, ctx &bctx.Context, idx int) ! {
+	plen := (idx + 1) * 7
+	mut vp := []u8{len: plen, cap: plen, init: u8(0x20 + idx)}
+	defer {
+		unsafe { vp.free() }
+	}
+	mut vf := make_test_frame('v', 7, u64(idx + 1) * 100_000_000, u64(idx + 1), vp)!
+	defer {
+		vf.destroy()
+	}
+	_ = rec.append(ctx, &vf)!
+}
+
+fn test_ad84_time_index_prefix_binding_monotonic_domains_and_errors() ! {
+	ctx := bctx.background()
+	mut key := make_test_auth_key()
+	defer {
+		unsafe { key.free() }
+	}
+	vc_cfg := make_test_vclock_cfg(0)!
+
+	// 1. Prefix tamper / swapped recording with identical config, auth_key, count, and suffix
+	//    but a modified frame 0 (before checkpoint 3) fails closed via snapshot_full_digest.
+	cfg := RecordingConfig{
+		recording_id:      'rec-prefix-bind'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        32
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut r_orig := open_recording_memory(cfg, key)!
+	defer {
+		r_orig.destroy()
+	}
+	mut r_swap := open_recording_memory(cfg, key)!
+	defer {
+		r_swap.destroy()
+	}
+	for i := 0; i < 16; i++ {
+		ad84_append_frame(mut r_orig, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+		// Frame 0 in r_swap has a different sequence/payload, frames 1..15 are identical.
+		if i == 0 {
+			ad84_append_frame(mut r_swap, &ctx, 7, 99, u64(1) * 100_000_000, u64(1))!
+		} else {
+			ad84_append_frame(mut r_swap, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+		}
+	}
+	mut idx_orig := r_orig.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, vc_cfg)!
+	defer {
+		idx_orig.destroy()
+	}
+	// In-memory cross-instance rejection fails closed with err_invalid_input.
+	if mut c_cross := r_swap.seek_time(&ctx, &idx_orig, u64(1_400_000_000)) {
+		c_cross.destroy()
+		assert false, 'in-memory index must not cross Recording instances'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	// Serialized decoded index (bound_instance == 0) catches modified prefix frame 0 via snapshot_full_digest!
+	need := idx_orig.encoded_size()
+	mut wire := []u8{len: need, cap: need}
+	unsafe { wire.flags.set(.noslices) }
+	defer {
+		unsafe { wire.free() }
+	}
+	_ = idx_orig.encode_into(mut wire)!
+	mut dec_orig := decode_time_index(wire, 16)!
+	defer {
+		dec_orig.destroy()
+	}
+	if mut c_pfx := r_swap.seek_time(&ctx, &dec_orig, u64(1_400_000_000)) {
+		c_pfx.destroy()
+		assert false, 'modified prefix before checkpoint must fail closed'
+	} else {
+		assert errors.code_of(err) == err_auth_failed
+		errors.destroy_error(err)
+	}
+
+	// 2. VirtualClockConfig.max_advance_ns violation inside prefix fails build_time_index closed.
+	wall := clock.from_v_time(time.unix(1700000000), .manual)!
+	tight_vc := simulation.VirtualClockConfig{
+		initial_wall:     wall
+		initial_mono_ns:  0
+		max_advance_ns:   50_000_000 // 50ms < 100ms step in r_orig
+		wall_skew_policy: .forbid_wall_jumps
+	}
+	if mut bad_vc := r_orig.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 16
+	}, tight_vc)
+	{
+		bad_vc.destroy()
+		assert false, 'max_advance_ns violation must fail build_time_index'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 3. Process-local .monotonic_manual recording parity (rehydrated into reserved external_device ID).
+	mut mclk := clock.new_manual_clock(wall, 100_000_000)!
+	defer {
+		mclk.destroy()
+	}
+	m_dom_id := mclk.domain_id()
+	man_cfg := RecordingConfig{
+		recording_id:      'rec-mono-manual'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .monotonic_manual
+		clock_domain_id:   m_dom_id
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        16
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut r_man := open_recording_memory(man_cfg, key)!
+	defer {
+		r_man.destroy()
+	}
+	frame_id := spatial.new_frame_id('imu')!
+	mut pay := [u8(0x09), 0x0a]
+	defer {
+		unsafe { pay.free() }
+	}
+	for i := 0; i < 8; i++ {
+		if i > 0 {
+			mclk.advance(100 * time.millisecond)!
+		}
+		inst := mclk.monotonic_now()!
+		st := provenance.from_instant(inst)!
+		mut sf := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+			sensor_id:         'imu-0'
+			frame:             frame_id
+			source_id:         'dev.imu'
+			observed_at:       st
+			received_at:       st
+			sequence:          u64(i + 1)
+			quality:           quality.valid()
+			unit:              units.unit_byte()
+			max_payload_bytes: 64
+		}, pay)!
+		_ = r_man.append(&ctx, &sf)!
+		sf.destroy()
+	}
+	mut idx_man := r_man.build_time_index(&ctx, TimeIndexConfig{
+		stride:          3
+		max_checkpoints: 8
+	}, vc_cfg)!
+	defer {
+		idx_man.destroy()
+	}
+	// Full RTX1 encode -> decode -> verify -> seek round-trip for .monotonic_manual (Rev-B1 / Adv-B2).
+	man_need := idx_man.encoded_size()
+	mut man_wire := []u8{len: man_need, cap: man_need}
+	unsafe { man_wire.flags.set(.noslices) }
+	defer {
+		unsafe { man_wire.free() }
+	}
+	assert idx_man.encode_into(mut man_wire)! == man_need
+	mut dec_man := decode_time_index(man_wire, 8)!
+	defer {
+		dec_man.destroy()
+	}
+	r_man.verify_time_index(&dec_man)!
+	ad84_oracle_seek_and_compare(mut r_man, &idx_man, vc_cfg, u64(500_000_000), true)!
+	ad84_oracle_seek_and_compare(mut r_man, &dec_man, vc_cfg, u64(500_000_000), true)!
+	ad84_oracle_seek_and_compare(mut r_man, &dec_man, vc_cfg, u64(700_000_000), true)!
+
+	// 3b. Process-local .monotonic_local full RTX1 encode -> decode -> verify -> seek round-trip.
+	loc_cfg := RecordingConfig{
+		recording_id:      'rec-mono-local'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .monotonic_local
+		clock_domain_id:   0
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        16
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut r_loc := open_recording_memory(loc_cfg, key)!
+	defer {
+		r_loc.destroy()
+	}
+	mut loc_ts := []u64{cap: 6}
+	unsafe { loc_ts.flags.set(.noslices) }
+	defer {
+		unsafe { loc_ts.free() }
+	}
+	for i := 0; i < 6; i++ {
+		st_loc := provenance.from_instant(clock.monotonic_now())!
+		loc_ts << (st_loc.monotonic_ns() or { u64(0) })
+		mut sf_loc := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+			sensor_id:         'loc-0'
+			frame:             frame_id
+			source_id:         'dev.loc'
+			observed_at:       st_loc
+			received_at:       st_loc
+			sequence:          u64(i + 1)
+			quality:           quality.valid()
+			unit:              units.unit_byte()
+			max_payload_bytes: 64
+		}, pay)!
+		_ = r_loc.append(&ctx, &sf_loc)!
+		sf_loc.destroy()
+	}
+	vc_loc := simulation.VirtualClockConfig{
+		initial_wall:     wall
+		initial_mono_ns:  loc_ts[0]
+		max_advance_ns:   10_000_000_000
+		wall_skew_policy: .forbid_wall_jumps
+	}
+	mut idx_loc := r_loc.build_time_index(&ctx, TimeIndexConfig{
+		stride:          2
+		max_checkpoints: 8
+	}, vc_loc)!
+	defer {
+		idx_loc.destroy()
+	}
+	loc_need := idx_loc.encoded_size()
+	mut loc_wire := []u8{len: loc_need, cap: loc_need}
+	unsafe { loc_wire.flags.set(.noslices) }
+	defer {
+		unsafe { loc_wire.free() }
+	}
+	assert idx_loc.encode_into(mut loc_wire)! == loc_need
+	mut dec_loc := decode_time_index(loc_wire, 8)!
+	defer {
+		dec_loc.destroy()
+	}
+	r_loc.verify_time_index(&dec_loc)!
+	ad84_oracle_seek_and_compare(mut r_loc, &dec_loc, vc_loc, loc_ts[4], true)!
+
+	// 3c. ReplayCursor.seek_time enforces immutable snapshot_len and VirtualClockConfig parity (Adv-B3).
+	mut cur_snap := r_man.open_cursor(0, vc_cfg)!
+	defer {
+		cur_snap.destroy()
+	}
+	// Mismatched VirtualClockConfig fails closed atomically.
+	vc_other := simulation.VirtualClockConfig{
+		initial_wall:     wall
+		initial_mono_ns:  50_000_000
+		max_advance_ns:   10_000_000_000
+		wall_skew_policy: .forbid_wall_jumps
+	}
+	mut idx_other_vc := r_man.build_time_index(&ctx, TimeIndexConfig{
+		stride:          3
+		max_checkpoints: 8
+	}, vc_other)!
+	defer {
+		idx_other_vc.destroy()
+	}
+	if _ := cur_snap.seek_time(&ctx, mut r_man, &idx_other_vc, u64(500_000_000)) {
+		assert false, 'cursor.seek_time must reject mismatched VirtualClockConfig'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert cur_snap.position() == 0
+	// Appending a frame and building a larger-snapshot index must be rejected by cur_snap.seek_time.
+	mclk.advance(100 * time.millisecond)!
+	st_extra := provenance.from_instant(mclk.monotonic_now()!)!
+	mut sf_extra := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'imu-extra'
+		frame:             frame_id
+		source_id:         'dev.imu'
+		observed_at:       st_extra
+		received_at:       st_extra
+		sequence:          9
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	_ = r_man.append(&ctx, &sf_extra)!
+	sf_extra.destroy()
+	mut idx_larger := r_man.build_time_index(&ctx, TimeIndexConfig{
+		stride:          3
+		max_checkpoints: 8
+	}, vc_cfg)!
+	defer {
+		idx_larger.destroy()
+	}
+	if _ := cur_snap.seek_time(&ctx, mut r_man, &idx_larger, u64(500_000_000)) {
+		assert false, 'cursor.seek_time must reject mismatched snapshot_len'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert cur_snap.position() == 0
+
+	// 3d. RTX1 u32 narrowing bounds (Adv-B4) and non-zero open_cursor offsets with variable payloads.
+	over_u32 := int(u64(max_u32) + u64(1))
+	if _ := (TimeIndexConfig{
+		stride:          over_u32
+		max_checkpoints: 4
+	}).validate() {
+		assert false, 'stride > max_u32 must fail validate()'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (TimeIndexConfig{
+		stride:          4
+		max_checkpoints: over_u32
+	}).validate() {
+		assert false, 'max_checkpoints > max_u32 must fail validate()'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	// Widened max_checkpoints > max_u32 must NOT truncate to 0 in decode_time_index.
+	mut dec_wide := decode_time_index(man_wire, over_u32)!
+	dec_wide.destroy()
+
+	// Non-zero open_cursor offsets (1, count-1, count) with variable-length payloads.
+	var_cfg := RecordingConfig{
+		recording_id:      'rec-var-off'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        16
+		max_payload_bytes: 128
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           500 * time.millisecond
+	}
+	mut r_var := open_recording_memory(var_cfg, key)!
+	defer {
+		r_var.destroy()
+	}
+	for i := 0; i < 5; i++ {
+		ad84_append_var_frame(mut r_var, &ctx, i)!
+	}
+	mut c_off1 := r_var.open_cursor(1, vc_cfg)!
+	defer {
+		c_off1.destroy()
+	}
+	mut f_off1, g_off1 := c_off1.next(&ctx, mut r_var)!
+	assert g_off1 && f_off1.sequence() == 2 && f_off1.payload_len() == 14
+	f_off1.destroy()
+	mut c_last := r_var.open_cursor(4, vc_cfg)!
+	defer {
+		c_last.destroy()
+	}
+	mut f_last, g_last := c_last.next(&ctx, mut r_var)!
+	assert g_last && f_last.sequence() == 5 && f_last.payload_len() == 35
+	f_last.destroy()
+	mut f_end, g_end := c_last.next(&ctx, mut r_var)!
+	f_end.destroy()
+	assert !g_end
+	mut c_eof := r_var.open_cursor(5, vc_cfg)!
+	defer {
+		c_eof.destroy()
+	}
+	mut f_eof, g_eof := c_eof.next(&ctx, mut r_var)!
+	f_eof.destroy()
+	assert !g_eof
+
+	// 4. Canceled context fails closed with err_canceled; closed recording fails with err_closed.
+	mut bg_ctx := bctx.background()
+	defer {
+		bg_ctx.destroy()
+	}
+	mut c_ctx, mut cancel_fn := bctx.with_cancel_bounded(mut bg_ctx, 2, 2)!
+	defer {
+		cancel_fn.close()
+		c_ctx.destroy()
+	}
+	cancel_fn.cancel()
+	if mut cc := r_orig.seek_time(&c_ctx, &idx_orig, u64(500_000_000)) {
+		cc.destroy()
+		assert false, 'canceled context must fail seek_time'
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	r_orig.close()!
+	if mut cl := r_orig.seek_time(&ctx, &idx_orig, u64(500_000_000)) {
+		cl.destroy()
+		assert false, 'closed recording must fail seek_time'
+	} else {
+		assert errors.code_of(err) == err_closed
 		errors.destroy_error(err)
 	}
 }
