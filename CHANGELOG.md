@@ -4,6 +4,45 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
+## 0.4.0
+
+- **`robotics.replay` authenticated sparse time index & verified `seek_time` (`AD-84`):**
+  - Add `TimeIndexConfig`, `ReplayTimeIndex`, `err_buffer_too_small` (`221113`),
+    `Recording.build_time_index`, `Recording.verify_time_index`,
+    `Recording.seek_time`, `ReplayCursor.seek_time` (error-atomic), and
+    `RTX1` canonical serialization (`ReplayTimeIndex.encode_into`,
+    `decode_time_index`, `encoded_size`), strictly restricted to
+    `.observed_time_monotonic` recordings on monotonic clock domains (failing
+    closed with `err_order_violation` on `.recorded_sequence` and
+    `err_clock_domain_mismatch` on `.wall_utc`).
+  - Authenticate every checkpoint and index header with constant-time
+    HMAC-SHA256 (`.hmac_sha256_authenticated`) or SHA-256
+    (`.unauthenticated_digest_only`, never claiming `is_authenticated() == true`)
+    covering the complete cursor state (`pos`, `journal_offset`,
+    `frame_obs_mono_ns`, `frames_val`, `seq_gaps`, `time_gaps`, `max_gap_ns`,
+    `divergences`, `prev_seq`, `prev_time`, `VirtualClock` state & config),
+    cumulative `full_record_digest`, and chained `prev_tag`, without copying
+    `auth_key`.
+  - Verify header tag, every binary-search pivot checkpoint (`O(log C)`),
+    chosen and neighbor checkpoints, and scanned suffix records (`<= stride`)
+    before returning a cursor positioned at the first frame with
+    `observed_at >= target_ns`, achieving `O(log C + stride)` verified time
+    seeking with exact frame, `VirtualClock`, and `ReplayReport` parity
+    against sequential replay from offset 0 (`produces_physical_effects() == false`).
+  - Upgrade `ReplayCursor.next()` and `scan_recovered_journal()` to `O(1)`
+    direct journal-offset reads (`storage.journal.Journal.read_at`) with
+    explicit sequence/kind verification and checked offset arithmetic.
+- **`robotics.dataset` adaptive natural-run merge sort for chronological group splits (`AD-85`):**
+  - Replace fixed `width = 1` bottom-up merge in `sort_group_buckets_stable`
+    with Timsort-style natural-run detection (strictly-descending reversal only
+    to preserve stability on equal keys), zero-allocation single-run fast paths
+    for already-sorted and strictly-reversed timelines, stable binary insertion
+    for short runs, Auger-Nicaud-Pivoteau 4-run merge collapse with binary
+    prefix/suffix trimming and half-sized scratch, and direct `orig_idx` split
+    mapping eliminating `group_slots` hash-table rebuilds in `assign_splits`
+    while preserving 100% bit-exact group ordering, `SplitSummary`,
+    `dataset_digest`, and zero-leakage guarantees.
+
 ## 0.3.0
 
 - **`robotics.mapping` deterministic 3D voxel-grid centroid downsampling (`AD-83`):**

@@ -1356,6 +1356,10 @@ mut:
 	group_id string
 	earliest provenance.SampleTime
 	split    aieval.DatasetSplit
+	orig_idx int
+	key_sec  i64
+	key_ns   u64
+	has_key  bool
 }
 
 fn split_by_group_hash(seed u64, group_id string, rule SplitRule) !aieval.DatasetSplit {
@@ -1531,15 +1535,269 @@ fn dataset_insert_episode_index(mut st DatasetState, ep_idx int) ! {
 	st.ep_index[pos] = ep_idx + 1
 }
 
-fn group_bucket_less_or_eq(a GroupBucket, b GroupBucket) bool {
-	cmp := a.earliest.compare_in_domain(b.earliest) or {
-		errors.destroy_error(err)
-		0
+struct GroupRun {
+	start int
+	len   int
+}
+
+fn group_bucket_compare_fallback(a GroupBucket, b GroupBucket) int {
+	av := a.earliest.is_valid()
+	bv := b.earliest.is_valid()
+	if av != bv {
+		return if av { 1 } else { -1 }
 	}
-	if cmp != 0 {
-		return cmp < 0
+	if av && bv {
+		ad := int(a.earliest.domain())
+		bd := int(b.earliest.domain())
+		if ad != bd {
+			return if ad < bd { -1 } else { 1 }
+		}
+		aid := a.earliest.domain_id()
+		bid := b.earliest.domain_id()
+		if aid != bid {
+			return if aid < bid { -1 } else { 1 }
+		}
+		cmp := a.earliest.compare_in_domain(b.earliest) or {
+			errors.destroy_error(err)
+			0
+		}
+		if cmp != 0 {
+			return cmp
+		}
 	}
-	return a.group_id <= b.group_id
+	if a.group_id < b.group_id {
+		return -1
+	}
+	if a.group_id > b.group_id {
+		return 1
+	}
+	return 0
+}
+
+fn group_bucket_less_or_eq_at(arr []GroupBucket, i int, j int) bool {
+	if arr[i].has_key && arr[j].has_key {
+		if arr[i].key_sec != arr[j].key_sec {
+			return arr[i].key_sec < arr[j].key_sec
+		}
+		if arr[i].key_ns != arr[j].key_ns {
+			return arr[i].key_ns < arr[j].key_ns
+		}
+		return arr[i].group_id <= arr[j].group_id
+	}
+	return group_bucket_compare_fallback(arr[i], arr[j]) <= 0
+}
+
+fn group_bucket_strictly_less_at(arr []GroupBucket, i int, j int) bool {
+	if arr[i].has_key && arr[j].has_key {
+		if arr[i].key_sec != arr[j].key_sec {
+			return arr[i].key_sec < arr[j].key_sec
+		}
+		if arr[i].key_ns != arr[j].key_ns {
+			return arr[i].key_ns < arr[j].key_ns
+		}
+		return arr[i].group_id < arr[j].group_id
+	}
+	return group_bucket_compare_fallback(arr[i], arr[j]) < 0
+}
+
+fn group_bucket_less_or_eq_2(a []GroupBucket, i int, b []GroupBucket, j int) bool {
+	if a[i].has_key && b[j].has_key {
+		if a[i].key_sec != b[j].key_sec {
+			return a[i].key_sec < b[j].key_sec
+		}
+		if a[i].key_ns != b[j].key_ns {
+			return a[i].key_ns < b[j].key_ns
+		}
+		return a[i].group_id <= b[j].group_id
+	}
+	return group_bucket_compare_fallback(a[i], b[j]) <= 0
+}
+
+fn group_bucket_strictly_less_2(a []GroupBucket, i int, b []GroupBucket, j int) bool {
+	if a[i].has_key && b[j].has_key {
+		if a[i].key_sec != b[j].key_sec {
+			return a[i].key_sec < b[j].key_sec
+		}
+		if a[i].key_ns != b[j].key_ns {
+			return a[i].key_ns < b[j].key_ns
+		}
+		return a[i].group_id < b[j].group_id
+	}
+	return group_bucket_compare_fallback(a[i], b[j]) < 0
+}
+
+fn reverse_group_buckets(mut groups []GroupBucket, start int, end int) {
+	mut lo := start
+	mut hi := end - 1
+	for lo < hi {
+		tmp := groups[lo]
+		groups[lo] = groups[hi]
+		groups[hi] = tmp
+		lo++
+		hi--
+	}
+}
+
+fn populate_group_bucket_keys(mut groups []GroupBucket) {
+	m := groups.len
+	if m == 0 {
+		return
+	}
+	first_t := groups[0].earliest
+	if !first_t.is_valid() {
+		for i := 0; i < m; i++ {
+			groups[i].has_key = false
+		}
+		return
+	}
+	is_wall := first_t.domain() == .wall_utc
+	for i := 0; i < m; i++ {
+		st := groups[i].earliest
+		if !st.is_valid() || !st.same_domain(first_t) {
+			for k := 0; k < m; k++ {
+				groups[k].has_key = false
+			}
+			return
+		}
+		if is_wall {
+			if wt := st.wall() {
+				groups[i].key_sec = wt.unix_seconds()
+				groups[i].key_ns = u64(wt.nanoseconds())
+				groups[i].has_key = true
+			} else {
+				for k := 0; k < m; k++ {
+					groups[k].has_key = false
+				}
+				return
+			}
+		} else {
+			if mn := st.monotonic_ns() {
+				groups[i].key_sec = 0
+				groups[i].key_ns = mn
+				groups[i].has_key = true
+			} else {
+				for k := 0; k < m; k++ {
+					groups[k].has_key = false
+				}
+				return
+			}
+		}
+	}
+}
+
+fn binary_insert_group_buckets(mut groups []GroupBucket, start int, run_end int, end int) {
+	for i := run_end; i < end; i++ {
+		mut lo := start
+		mut hi := i
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if group_bucket_less_or_eq_at(groups, mid, i) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < i {
+			val := groups[i]
+			for p := i; p > lo; p-- {
+				groups[p] = groups[p - 1]
+			}
+			groups[lo] = val
+		}
+	}
+}
+
+fn merge_group_runs_stable(mut a []GroupBucket, mut scratch []GroupBucket, start int, len1 int, len2 int) {
+	s2 := start + len1
+	if group_bucket_less_or_eq_at(a, s2 - 1, s2) {
+		return
+	}
+	// Binary-trim leading elements of run 1 already <= first element of run 2.
+	mut s1 := start
+	mut l1 := len1
+	{
+		mut lo := 0
+		mut hi := l1
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if group_bucket_less_or_eq_at(a, s1 + mid, s2) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		s1 += lo
+		l1 -= lo
+		if l1 == 0 {
+			return
+		}
+	}
+	// Binary-trim trailing elements of run 2 already >= last element of run 1.
+	mut l2 := len2
+	last1_idx := s1 + l1 - 1
+	{
+		mut lo := 0
+		mut hi := l2
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if group_bucket_strictly_less_at(a, s2 + mid, last1_idx) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		l2 = lo
+		if l2 == 0 {
+			return
+		}
+	}
+	// Copy only the smaller run into scratch (<= m/2 elements).
+	if l1 <= l2 {
+		for p := 0; p < l1; p++ {
+			scratch[p] = a[s1 + p]
+		}
+		mut i := 0
+		mut j := s2
+		mut k := s1
+		end2 := s2 + l2
+		for i < l1 && j < end2 {
+			if group_bucket_less_or_eq_2(scratch, i, a, j) {
+				a[k] = scratch[i]
+				i++
+			} else {
+				a[k] = a[j]
+				j++
+			}
+			k++
+		}
+		for i < l1 {
+			a[k] = scratch[i]
+			i++
+			k++
+		}
+	} else {
+		for p := 0; p < l2; p++ {
+			scratch[p] = a[s2 + p]
+		}
+		mut i := s1 + l1 - 1
+		mut j := l2 - 1
+		mut k := s2 + l2 - 1
+		for i >= s1 && j >= 0 {
+			if group_bucket_strictly_less_2(scratch, j, a, i) {
+				a[k] = a[i]
+				i--
+			} else {
+				a[k] = scratch[j]
+				j--
+			}
+			k--
+		}
+		for j >= 0 {
+			a[k] = scratch[j]
+			j--
+			k--
+		}
+	}
 }
 
 fn sort_group_buckets_stable(mut groups []GroupBucket) {
@@ -1547,55 +1805,120 @@ fn sort_group_buckets_stable(mut groups []GroupBucket) {
 	if m <= 1 {
 		return
 	}
-	mut scratch := []GroupBucket{len: m, cap: m}
+	populate_group_bucket_keys(mut groups)
+	mut stack := []GroupRun{}
+	unsafe { stack.flags.set(.noslices) }
+	defer {
+		if stack.cap > 0 {
+			unsafe { stack.free() }
+		}
+	}
+	mut scratch := []GroupBucket{}
 	unsafe { scratch.flags.set(.noslices) }
 	defer {
-		unsafe { scratch.free() }
+		if scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
 	}
-	mut width := 1
-	for width < m {
-		mut left := 0
-		for left < m {
-			mut mid := left + width
-			if mid > m {
-				mid = m
-			}
-			mut right := left + width * 2
-			if right > m {
-				right = m
-			}
-			mut i := left
-			mut j := mid
-			mut k := left
-			for i < mid && j < right {
-				if group_bucket_less_or_eq(groups[i], groups[j]) {
-					scratch[k] = groups[i]
-					i++
-				} else {
-					scratch[k] = groups[j]
-					j++
+	mut sp := 0
+	min_run := 16
+	mut pos := 0
+	for pos < m {
+		mut end := pos + 1
+		if end < m {
+			if group_bucket_less_or_eq_at(groups, pos, end) {
+				end++
+				for end < m && group_bucket_less_or_eq_at(groups, end - 1, end) {
+					end++
 				}
-				k++
+			} else {
+				// Strictly descending run only so equal keys preserve relative order.
+				end++
+				for end < m && group_bucket_strictly_less_at(groups, end, end - 1) {
+					end++
+				}
+				reverse_group_buckets(mut groups, pos, end)
 			}
-			for i < mid {
-				scratch[k] = groups[i]
-				i++
-				k++
-			}
-			for j < right {
-				scratch[k] = groups[j]
-				j++
-				k++
-			}
-			for p := left; p < right; p++ {
-				groups[p] = scratch[p]
-			}
-			left += width * 2
 		}
-		if width > max_int / 2 {
-			break
+		mut run_len := end - pos
+		if pos == 0 && run_len == m {
+			// Single natural run (already sorted or strictly reversed): zero allocations.
+			return
 		}
-		width *= 2
+		if run_len < min_run && end < m {
+			mut force_end := pos + min_run
+			if force_end > m {
+				force_end = m
+			}
+			binary_insert_group_buckets(mut groups, pos, end, force_end)
+			end = force_end
+			run_len = end - pos
+		}
+		if pos == 0 && run_len == m {
+			return
+		}
+		if stack.cap == 0 {
+			// Fibonacci growth guarantees <= 92 active runs for any 64-bit array length.
+			stack = []GroupRun{len: 128, cap: 128}
+			unsafe { stack.flags.set(.noslices) }
+		}
+		if scratch.cap == 0 {
+			half := m / 2 + 1
+			scratch = []GroupBucket{len: half, cap: half}
+			unsafe { scratch.flags.set(.noslices) }
+		}
+		stack[sp] = GroupRun{
+			start: pos
+			len:   run_len
+		}
+		sp++
+		pos = end
+		// Auger-Nicaud-Pivoteau 4-run Timsort merge-collapse invariant.
+		for sp > 1 {
+			mut n := sp - 2
+			if (n > 0 && stack[n - 1].len <= stack[n].len + stack[n + 1].len)
+				|| (n > 1 && stack[n - 2].len <= stack[n - 1].len + stack[n].len) {
+				if stack[n - 1].len < stack[n + 1].len {
+					n--
+				}
+				merge_group_runs_stable(mut groups, mut scratch, stack[n].start, stack[n].len,
+					stack[n + 1].len)
+				stack[n] = GroupRun{
+					start: stack[n].start
+					len:   stack[n].len + stack[n + 1].len
+				}
+				for t := n + 1; t + 1 < sp; t++ {
+					stack[t] = stack[t + 1]
+				}
+				sp--
+			} else if stack[n].len <= stack[n + 1].len {
+				merge_group_runs_stable(mut groups, mut scratch, stack[n].start, stack[n].len,
+					stack[n + 1].len)
+				stack[n] = GroupRun{
+					start: stack[n].start
+					len:   stack[n].len + stack[n + 1].len
+				}
+				sp--
+			} else {
+				break
+			}
+		}
+	}
+	for sp > 1 {
+		mut n := sp - 2
+		if n > 0 && stack[n - 1].len < stack[n + 1].len {
+			n--
+		}
+		merge_group_runs_stable(mut groups, mut scratch, stack[n].start, stack[n].len,
+			stack[n + 1].len)
+		stack[n] = GroupRun{
+			start: stack[n].start
+			len:   stack[n].len + stack[n + 1].len
+		}
+		for t := n + 1; t + 1 < sp; t++ {
+			stack[t] = stack[t + 1]
+		}
+		sp--
 	}
 }
 
@@ -1770,6 +2093,7 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 					group_id: gid
 					earliest: ep.started_val
 					split:    .unset
+					orig_idx: gidx
 				}
 				group_slots[pos] = gidx + 1
 				break
@@ -1789,34 +2113,31 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 		}
 		ep_group_idx[i] = gidx
 	}
+	mut group_splits := []aieval.DatasetSplit{len: groups.len, cap: groups.len}
+	unsafe { group_splits.flags.set(.noslices) }
+	defer {
+		unsafe { group_splits.free() }
+	}
 	if rule.strategy == .deterministic_group_hash {
 		for g := 0; g < groups.len; g++ {
-			groups[g].split = split_by_group_hash(rule.seed, groups[g].group_id, rule)!
+			sp := split_by_group_hash(rule.seed, groups[g].group_id, rule)!
+			groups[g].split = sp
+			group_splits[g] = sp
 		}
 	} else {
-		// .chronological_group_cut: O(G log G) stable sort by (earliest, group_id)
+		// .chronological_group_cut: adaptive natural-run merge sort by (earliest, group_id)
 		sort_group_buckets_stable(mut groups)
 		m := groups.len
 		for k := 0; k < m; k++ {
 			pos_bps := u64(k) * u64(10000) / u64(m)
+			mut sp := aieval.DatasetSplit.test
 			if pos_bps < u64(rule.train_bps) {
-				groups[k].split = .train
+				sp = .train
 			} else if pos_bps < u64(rule.train_bps) + u64(rule.validation_bps) {
-				groups[k].split = .validation
-			} else {
-				groups[k].split = .test
+				sp = .validation
 			}
-		}
-		// Rebuild group_slots against sorted positions for O(1) assignment emission.
-		for p := 0; p < group_slots.len; p++ {
-			group_slots[p] = 0
-		}
-		for g := 0; g < groups.len; g++ {
-			mut pos := int(fnv1a_64_str(groups[g].group_id) & mask)
-			for group_slots[pos] != 0 {
-				pos = int(u64(pos + 1) & mask)
-			}
-			group_slots[pos] = g + 1
+			groups[k].split = sp
+			group_splits[groups[k].orig_idx] = sp
 		}
 	}
 	mut assignments := []SplitAssignment{cap: n}
@@ -1826,24 +2147,7 @@ pub fn (mut d Dataset) assign_splits(rule SplitRule) !SplitSummary {
 	mut test_cnt := 0
 	for i := 0; i < n; i++ {
 		ep := &d.state.episodes[i]
-		mut sp := aieval.DatasetSplit.test
-		if rule.strategy == .deterministic_group_hash {
-			sp = groups[ep_group_idx[i]].split
-		} else {
-			gid := ep.group_id_val
-			mut pos := int(fnv1a_64_str(gid) & mask)
-			for {
-				cur := group_slots[pos]
-				if cur == 0 {
-					break
-				}
-				if groups[cur - 1].group_id == gid {
-					sp = groups[cur - 1].split
-					break
-				}
-				pos = int(u64(pos + 1) & mask)
-			}
-		}
+		sp := group_splits[ep_group_idx[i]]
 		match sp {
 			.train { train_cnt++ }
 			.validation { val_cnt++ }

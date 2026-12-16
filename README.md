@@ -197,7 +197,7 @@ From the library checkout, run the bundled end-to-end example with
 - `robotics.localization`: `observations.Estimate[spatial.Pose]` wrapper, explicit `.unknown`/`.stale`/`.degraded`/`.lost` status, and offline ATE evaluation (`guarantees_global_convergence() == false`).
 - `robotics.world`: `WorldSnapshot` separating observed `WorldFact`s from probabilistic `WorldEstimate`s and preserving missing entity markers (`fabricates_missing_observations() == false`, `merges_estimates_as_ground_truth() == false`).
 - `robotics.tasks`: declarative `TaskSpec` validation against fresh world snapshots and `ai.skills.SkillCatalog` without physical dispatch (`dispatches_physical_actuation() == false`, `authorizes_implicitly() == false`).
-- `robotics.replay`: `storage.journal.Journal`-backed `Recording` with optional HMAC-SHA256 authentication, `simulation.VirtualClock` `ReplayCursor`, and zero physical effects (`produces_physical_effects() == false`).
+- `robotics.replay`: `storage.journal.Journal`-backed `Recording` with optional HMAC-SHA256 authentication, authenticated sparse `ReplayTimeIndex` with verified `seek_time` (`O(log C + stride)` on `.observed_time_monotonic` recordings), `simulation.VirtualClock` `ReplayCursor`, and zero physical effects (`produces_physical_effects() == false`).
 - `robotics.dataset`: provenance- and privacy-enforced `DatasetManifest`, explicit missing-sample markers in `Episode`, and leakage-free `SplitRule` (`allows_cross_split_leakage() == false`, `strips_provenance_on_split() == false`).
 - `robotics.eval`: physical-unit offline `EvaluationReport` with baseline comparison, uncertainty intervals, and mandatory sim-to-real disclaimers (`certifies_real_world_safety() == false`, `treats_sim_pass_as_field_safe() == false`).
 - `robotics.safety`: fail-closed observation interface toward independent supervisors over `security.policy` and `security.AuditLog` (`is_safety_critical_controller() == false`, `allows_policy_bypass() == false`, `certifies_iso10218() == false`).
@@ -212,7 +212,7 @@ From the library checkout, run the bundled end-to-end example with
 - [API Design Standard](docs/api-design.md)
 - [Ownership, Lifetime (`-gc none`) & Error Atomicity](docs/ownership-lifetime.md)
 - [Mathematical Laws & Independent Oracles](docs/laws.md)
-- [DRIFT Behaviour Contracts](docs/contract.md) (17 contracts / 167 cases)
+- [DRIFT Behaviour Contracts](docs/contract.md) (17 contracts / 174 cases)
 - [Testing & Verification Strategy](docs/testing.md)
 - [DRIFT Governance](docs/governance.md) · [Evidence & Reproducibility](docs/evidence.md) · [Release Checklist](docs/release.md)
 - [Changelog](CHANGELOG.md)

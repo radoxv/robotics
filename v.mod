@@ -1,7 +1,7 @@
 Module {
 	name: 'robotics'
 	description: 'Explicit-policy V robotics library: REP-103/NED frames, acyclic transform trees, sandboxed digital-twin scenes, bounded kinematic models, calibrated capability-gated sensors, non-authoritative perception, conservative sensor fusion, bounded occupancy/point-cloud mapping, pose localization, fact/estimate world snapshots, declarative task coordination, authenticated zero-effect replay, leakage-free provenance datasets, physical offline evaluation, independent safety observation, ROS 2/DDS adapter, and read-only diagnostics'
-	version: '0.3.0'
+	version: '0.4.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/robotics'

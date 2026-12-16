@@ -234,3 +234,173 @@ fn test_law_hmac_tamper_never_advances_or_returns_eof() ! {
 	wall := clock.from_v_time(time.unix(1700000000), .manual)!
 	check_law_tamper_cursor(ctx, mut rec_bad, wall)!
 }
+
+fn law_compare_seek_with_seq(ctx &bctx.Context, mut rec Recording, idx &ReplayTimeIndex, vc_cfg simulation.VirtualClockConfig, target_ns u64) ! {
+	mut seq_cur := rec.open_cursor(0, vc_cfg)!
+	defer {
+		seq_cur.destroy()
+	}
+	mut expected_pos := 0
+	mut seq_has := false
+	mut seq_first := robotics.SensorFrame{}
+	defer {
+		seq_first.destroy()
+	}
+	for {
+		p := seq_cur.position()
+		mut sf, got := seq_cur.next(ctx, mut rec)!
+		if !got {
+			sf.destroy()
+			expected_pos = p
+			break
+		}
+		if (sf.observed_at().monotonic_ns() or { u64(0) }) >= target_ns {
+			expected_pos = p
+			seq_has = true
+			seq_first = sf
+			break
+		}
+		sf.destroy()
+	}
+
+	mut seek_cur := rec.seek_time(ctx, idx, target_ns)!
+	defer {
+		seek_cur.destroy()
+	}
+	assert seek_cur.position() == expected_pos
+	if seq_has {
+		mut sf, got := seek_cur.next(ctx, mut rec)!
+		defer {
+			sf.destroy()
+		}
+		assert got
+		assert sf.sequence() == seq_first.sequence()
+		assert sf.payload_digest().equal(seq_first.payload_digest())
+		assert seek_cur.virtual_now_ns() == seq_cur.virtual_now_ns()
+		for {
+			mut rf, rg := seq_cur.next(ctx, mut rec)!
+			mut gf, gg := seek_cur.next(ctx, mut rec)!
+			assert gg == rg
+			if !rg {
+				rf.destroy()
+				gf.destroy()
+				break
+			}
+			assert gf.sequence() == rf.sequence()
+			assert gf.payload_digest().equal(rf.payload_digest())
+			assert seek_cur.virtual_now_ns() == seq_cur.virtual_now_ns()
+			rf.destroy()
+			gf.destroy()
+		}
+	} else {
+		assert seek_cur.virtual_now_ns() == seq_cur.virtual_now_ns()
+		mut eof_f, eof_g := seek_cur.next(ctx, mut rec)!
+		eof_f.destroy()
+		assert !eof_g
+	}
+	mut rep_seq := seq_cur.report()!
+	defer {
+		rep_seq.destroy()
+	}
+	mut rep_seek := seek_cur.report()!
+	defer {
+		rep_seek.destroy()
+	}
+	assert rep_seek.frames_replayed() == rep_seq.frames_replayed()
+	assert rep_seek.sequence_gaps() == rep_seq.sequence_gaps()
+	assert rep_seek.time_gaps() == rep_seq.time_gaps()
+	assert rep_seek.max_gap_ns() == rep_seq.max_gap_ns()
+	assert rep_seek.divergences() == rep_seq.divergences()
+	assert rep_seek.is_authenticated() == rep_seq.is_authenticated()
+	assert rep_seek.is_digest_verified() == rep_seq.is_digest_verified()
+	assert rep_seek.recording_digest().equal(rep_seq.recording_digest())
+}
+
+fn test_law_time_index_seek_parity_with_sequential_replay() ! {
+	assert !produces_physical_effects()
+	mut key := []u8{len: 32, cap: 32, init: u8(0x61)}
+	defer {
+		unsafe { key.free() }
+	}
+	cfg := RecordingConfig{
+		recording_id:      'law-tidx'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+			minor: 0
+			patch: 0
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   11
+		order:             .observed_time_monotonic
+		auth_mode:         .hmac_sha256_authenticated
+		max_frames:        64
+		max_payload_bytes: 256
+		max_journal_bytes: 65536
+		durability:        .memory_only
+		max_gap:           250 * time.millisecond
+	}
+	mut rec := open_recording_memory(cfg, key)!
+	defer {
+		rec.destroy()
+	}
+	ctx := bctx.background()
+	mut rng := u64(0x243f6a8885a308d3)
+	mut cur_ns := u64(100_000_000)
+	mut cur_seq := u64(1)
+	for i := 0; i < 24; i++ {
+		rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+		// Mix zero-delta duplicate timestamps, normal steps, and time/sequence gaps.
+		step_kind := int((rng >> 32) % u64(4))
+		if i > 0 {
+			if step_kind == 1 {
+				cur_ns += u64(100_000_000)
+			} else if step_kind == 2 {
+				cur_ns += u64(400_000_000)
+			} else if step_kind == 3 {
+				cur_ns += u64(50_000_000)
+				cur_seq += 2
+			}
+			cur_seq++
+		}
+		mut sf := &robotics.SensorFrame{}
+		unsafe {
+			*sf = law_make_frame(cur_seq, cur_ns, rng)!
+		}
+		_ = rec.append(&ctx, sf)!
+		sf.destroy()
+		unsafe { free(sf) }
+	}
+	wall := clock.from_v_time(time.unix(1700000000), .manual)!
+	vc_cfg := simulation.VirtualClockConfig{
+		initial_wall:     wall
+		initial_mono_ns:  0
+		max_advance_ns:   1_000_000_000
+		wall_skew_policy: .forbid_wall_jumps
+	}
+	mut idx := rec.build_time_index(&ctx, TimeIndexConfig{
+		stride:          5
+		max_checkpoints: 16
+	}, vc_cfg)!
+	defer {
+		idx.destroy()
+	}
+	need := idx.encoded_size()
+	mut wire := []u8{len: need, cap: need}
+	unsafe { wire.flags.set(.noslices) }
+	defer {
+		unsafe { wire.free() }
+	}
+	_ = idx.encode_into(mut wire)!
+	mut dec := decode_time_index(wire, 16)!
+	defer {
+		dec.destroy()
+	}
+	rec.verify_time_index(&dec)!
+	mut probes := [u64(0), u64(100_000_000), u64(350_000_000), u64(800_000_000), cur_ns, cur_ns + 1]
+	defer {
+		unsafe { probes.free() }
+	}
+	for tgt in probes {
+		law_compare_seek_with_seq(&ctx, mut rec, &dec, vc_cfg, tgt)!
+	}
+}

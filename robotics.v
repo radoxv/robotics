@@ -18,7 +18,7 @@ import time
 import wire.timesync
 
 // Library semantic version matching v.mod.
-pub const version = '0.3.0'
+pub const version = '0.4.0'
 
 // Disjoint stable error codes for root module robotics (220000..220099).
 pub const err_invalid_config = 220001
