@@ -2253,3 +2253,581 @@ fn test_ad84_time_index_prefix_binding_monotonic_domains_and_errors() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn hardening_write_raw_journal(path string, jcfg journal.JournalConfig, records [][]u8) ! {
+	tmp := make_test_temp_journal_path('robotics_replay_r2_stage')
+	defer {
+		if os.exists(tmp) {
+			os.rm(tmp) or { errors.destroy_error(err) }
+		}
+		unsafe { tmp.free() }
+	}
+	if os.exists(tmp) {
+		os.rm(tmp) or { errors.destroy_error(err) }
+	}
+	{
+		mut j := journal.open_file(tmp, jcfg)!
+		defer {
+			j.destroy()
+		}
+		for r in records {
+			_ = j.append(r)!
+		}
+		j.sync()!
+		j.close()!
+	}
+	raw := os.read_bytes(tmp)!
+	defer {
+		unsafe { raw.free() }
+	}
+	// Overwrite path in place (same inode) so open Recording file descriptors observe the tampered bytes.
+	mut f := os.open_file(path, 'wb')!
+	defer {
+		f.close()
+	}
+	_ = f.write(raw)!
+	f.flush()
+}
+
+fn hardening_write_u64_le(mut buf []u8, off int, v u64) {
+	for i := 0; i < 8; i++ {
+		buf[off + i] = u8((v >> u64(i * 8)) & u64(0xff))
+	}
+}
+
+fn test_hardening_rpf2_truncation_domain_order_and_rtx1_invariants() ! {
+	ctx := bctx.background()
+	vc_cfg := make_test_vclock_cfg(0)!
+	mut pay := [u8(0x11), 0x22, 0x33, 0x44]
+	defer {
+		unsafe { pay.free() }
+	}
+
+	// R1: Truncated RPF2 body (>= 64 bytes) and absurd length-prefix varint must fail with
+	//     err_corrupt_recording (221107), never leak raw codec errors.
+	mut sf_ok := make_test_frame('cam-r1', 7, 100_000_000, 1, pay)!
+	defer {
+		sf_ok.destroy()
+	}
+	mut enc_ok := encode_frame_record(&sf_ok, 'rec-r1', schema.SchemaVersion{
+		major: 1
+	}, 0, .unauthenticated_digest_only, []u8{})!
+	defer {
+		unsafe { enc_ok.free() }
+	}
+	assert enc_ok.len > 64
+	mut trunc64 := []u8{len: 64, cap: 64}
+	unsafe { trunc64.flags.set(.noslices) }
+	defer {
+		unsafe { trunc64.free() }
+	}
+	for i := 0; i < 64; i++ {
+		trunc64[i] = enc_ok[i]
+	}
+	if df := decode_frame_raw(trunc64) {
+		free_decoded_frame_raw(df)
+		assert false, 'truncated 64-byte RPF2 body must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+	mut bad_lp := []u8{len: 70, cap: 70}
+	unsafe { bad_lp.flags.set(.noslices) }
+	defer {
+		unsafe { bad_lp.free() }
+	}
+	bad_lp[0] = `R`
+	bad_lp[1] = `P`
+	bad_lp[2] = `F`
+	bad_lp[3] = `2`
+	bad_lp[4] = u8(0xc8) // uvarint 200 (0xc8 0x01) > remaining 64 bytes
+	bad_lp[5] = u8(0x01)
+	if df := decode_frame_raw(bad_lp) {
+		free_decoded_frame_raw(df)
+		assert false, 'oversized length-prefix varint in RPF2 must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+
+	// R2: Post-open live file tamper (valid journal CRC32C & valid payload SHA-256) with:
+	//     (a) cross-clock-domain record -> err_clock_domain_mismatch on cur.next() and seek_time()
+	//     (b) out-of-order monotonic timestamp -> err_order_violation on cur.next() and seek_time()
+	//     (c) oversized payload exceeding cfg.max_payload_bytes -> err_corrupt_recording (not robotics code)
+	jpath := make_test_temp_journal_path('robotics_replay_r2_tamper')
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+	cfg := RecordingConfig{
+		recording_id:      'rec-r2'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+		}
+		clock_domain:      .external_device
+		clock_domain_id:   7
+		order:             .observed_time_monotonic
+		auth_mode:         .unauthenticated_digest_only
+		max_frames:        16
+		max_payload_bytes: 8
+		max_journal_bytes: 65536
+		durability:        .fsync_full
+		max_gap:           500 * time.millisecond
+	}
+	jcfg := replay_journal_config(cfg)!
+
+	mut f0 := make_test_frame('f0', 7, 100_000_000, 1, pay)!
+	defer {
+		f0.destroy()
+	}
+	mut f1 := make_test_frame('f1-pad-0123456789', 7, 200_000_000, 2, pay)!
+	defer {
+		f1.destroy()
+	}
+	mut f_bad_dom := make_test_frame('f1-dom-0123456789', 99, 200_000_000, 2, pay)!
+	defer {
+		f_bad_dom.destroy()
+	}
+	mut f_regress := make_test_frame('f1-reg-0123456789', 7, 50_000_000, 2, pay)!
+	defer {
+		f_regress.destroy()
+	}
+	mut big_pay := []u8{len: 16, cap: 16, init: u8(0x55)}
+	defer {
+		unsafe { big_pay.free() }
+	}
+	mut f_big := make_test_frame('fb', 7, 200_000_000, 2, big_pay)!
+	defer {
+		f_big.destroy()
+	}
+	mut e0 := encode_frame_record(&f0, cfg.recording_id, cfg.schema_version, 0, cfg.auth_mode,
+		[]u8{})!
+	defer {
+		unsafe { e0.free() }
+	}
+	mut e_bad_dom := encode_frame_record(&f_bad_dom, cfg.recording_id, cfg.schema_version,
+		1, cfg.auth_mode, []u8{})!
+	defer {
+		unsafe { e_bad_dom.free() }
+	}
+	mut e_regress := encode_frame_record(&f_regress, cfg.recording_id, cfg.schema_version,
+		1, cfg.auth_mode, []u8{})!
+	defer {
+		unsafe { e_regress.free() }
+	}
+	mut e_big := encode_frame_record(&f_big, cfg.recording_id, cfg.schema_version, 1,
+		cfg.auth_mode, []u8{})!
+	defer {
+		unsafe { e_big.free() }
+	}
+
+	// Open clean 2-frame file recording, build index, then tamper record 1 on disk.
+	mut r_live := open_recording_file(jpath, cfg, []u8{})!
+	defer {
+		r_live.destroy()
+	}
+	_ = r_live.append(&ctx, &f0)!
+	_ = r_live.append(&ctx, &f1)!
+	r_live.sync()!
+	mut idx_live := r_live.build_time_index(&ctx, TimeIndexConfig{
+		stride:          4
+		max_checkpoints: 4
+	}, vc_cfg)!
+	defer {
+		idx_live.destroy()
+	}
+
+	// (a) Swap record 1 on disk with cross-domain record (domain_id 99 vs 7).
+	mut recs_dom := [e0, e_bad_dom]
+	defer {
+		unsafe { (&array(&recs_dom)).free() }
+	}
+	hardening_write_raw_journal(jpath, jcfg, recs_dom)!
+	mut cur_dom := r_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_dom.destroy()
+	}
+	mut out0, got0 := cur_dom.next(&ctx, mut r_live)!
+	assert got0
+	out0.destroy()
+	if mut out_bad, _ := cur_dom.next(&ctx, mut r_live) {
+		out_bad.destroy()
+		assert false, 'post-open cross-domain record must fail cur.next()'
+	} else {
+		assert errors.code_of(err) == err_clock_domain_mismatch
+		errors.destroy_error(err)
+	}
+	assert cur_dom.position() == 1
+	if mut c_sd := r_live.seek_time(&ctx, &idx_live, u64(200_000_000)) {
+		c_sd.destroy()
+		assert false, 'post-open cross-domain record must fail seek_time()'
+	} else {
+		assert errors.code_of(err) == err_clock_domain_mismatch
+		errors.destroy_error(err)
+	}
+
+	// (b) Swap record 1 on disk with regressive timestamp (50ms < 100ms).
+	mut recs_reg := [e0, e_regress]
+	defer {
+		unsafe { (&array(&recs_reg)).free() }
+	}
+	hardening_write_raw_journal(jpath, jcfg, recs_reg)!
+	mut cur_reg := r_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_reg.destroy()
+	}
+	mut out_r0, got_r0 := cur_reg.next(&ctx, mut r_live)!
+	assert got_r0
+	out_r0.destroy()
+	vnow_before_reg := cur_reg.virtual_now_ns()
+	mut rep_before_reg := cur_reg.report()!
+	defer {
+		rep_before_reg.destroy()
+	}
+	if mut out_r1, _ := cur_reg.next(&ctx, mut r_live) {
+		out_r1.destroy()
+		assert false, 'post-open regressive monotonic record must fail cur.next()'
+	} else {
+		assert errors.code_of(err) == err_order_violation
+		errors.destroy_error(err)
+	}
+	assert cur_reg.position() == 1
+	assert cur_reg.virtual_now_ns() == vnow_before_reg
+	mut rep_after_reg := cur_reg.report()!
+	defer {
+		rep_after_reg.destroy()
+	}
+	ad84_assert_reports_equal(&rep_after_reg, &rep_before_reg)
+	if mut c_sr := r_live.seek_time(&ctx, &idx_live, u64(150_000_000)) {
+		c_sr.destroy()
+		assert false, 'post-open regressive monotonic record must fail seek_time()'
+	} else {
+		assert errors.code_of(err) == err_order_violation
+		errors.destroy_error(err)
+	}
+
+	// (c) Swap record 1 on disk with payload > max_payload_bytes -> err_corrupt_recording.
+	mut recs_big := [e0, e_big]
+	defer {
+		unsafe { (&array(&recs_big)).free() }
+	}
+	hardening_write_raw_journal(jpath, jcfg, recs_big)!
+	mut cur_big := r_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_big.destroy()
+	}
+	mut out_b0, got_b0 := cur_big.next(&ctx, mut r_live)!
+	assert got_b0
+	out_b0.destroy()
+	if mut out_b1, _ := cur_big.next(&ctx, mut r_live) {
+		out_b1.destroy()
+		assert false, 'post-open oversized payload must fail cur.next()'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+	assert cur_big.position() == 1
+
+	// R3: RTX1 structural invariants in decode_time_index.
+	mut r_rtx := open_recording_memory(RecordingConfig{
+		...cfg
+		recording_id:      'rec-r3'
+		max_payload_bytes: 64
+		durability:        .memory_only
+	}, []u8{})!
+	defer {
+		r_rtx.destroy()
+	}
+	for i := 0; i < 6; i++ {
+		ad84_append_frame(mut r_rtx, &ctx, 7, i, u64(i + 1) * 100_000_000, u64(i + 1))!
+	}
+	mut idx_rtx := r_rtx.build_time_index(&ctx, TimeIndexConfig{
+		stride:          2
+		max_checkpoints: 8
+	}, vc_cfg)!
+	defer {
+		idx_rtx.destroy()
+	}
+	need := idx_rtx.encoded_size()
+	mut wire := []u8{len: need, cap: need}
+	unsafe { wire.flags.set(.noslices) }
+	defer {
+		unsafe { wire.free() }
+	}
+	_ = idx_rtx.encode_into(mut wire)!
+	hdr_len := time_index_header_fixed_bytes + 'rec-r3'.len
+
+	// (a) Non-canonical checkpoint 0 journal_offset (> journal_file_header_bytes) fails decode.
+	mut w_bad_off0 := clone_bytes_noslices(wire)
+	defer {
+		unsafe { w_bad_off0.free() }
+	}
+	hardening_write_u64_le(mut w_bad_off0, hdr_len + 4, u64(journal.journal_file_header_bytes) + 8)
+	if mut d0 := decode_time_index(w_bad_off0, 8) {
+		d0.destroy()
+		assert false, 'non-canonical checkpoint 0 journal_offset must fail decode'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+
+	// (b) Checkpoint 1 prev_obs_mono disagreeing with prev_time.mono_ns fails decode.
+	//     Checkpoint layout: pos(4)+joff(8)+obs_mono(8)+frames(8)+seq_gaps(8)+time_gaps(8)+
+	//     max_gap(8)+divs(8)+has_prev(1)+prev_seq(8)+prev_time(38) = 107 -> prev_obs_mono at +107.
+	mut w_bad_pm := clone_bytes_noslices(wire)
+	defer {
+		unsafe { w_bad_pm.free() }
+	}
+	chk1_off := hdr_len + time_index_checkpoint_bytes
+	hardening_write_u64_le(mut w_bad_pm, chk1_off + 107, u64(250_000_000))
+	if mut d1 := decode_time_index(w_bad_pm, 8) {
+		d1.destroy()
+		assert false, 'prev_obs_mono mismatching prev_time.mono_ns must fail decode'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+
+	// (c) Checkpoint 1 prev_time/prev_obs_mono preceding checkpoint 0 frame_obs_mono_ns fails decode.
+	//     prev_time.mono_ns is at +69 (prev_time start) + 10 (domain 1 + dom_id 8 + has_mono 1) = +79.
+	mut w_bad_prev_order := clone_bytes_noslices(wire)
+	defer {
+		unsafe { w_bad_prev_order.free() }
+	}
+	hardening_write_u64_le(mut w_bad_prev_order, chk1_off + 79, u64(50_000_000))
+	hardening_write_u64_le(mut w_bad_prev_order, chk1_off + 107, u64(50_000_000))
+	if mut d2 := decode_time_index(w_bad_prev_order, 8) {
+		d2.destroy()
+		assert false, 'checkpoint prev_obs_mono preceding previous checkpoint timestamp must fail decode'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+
+	// R4: Empty sensor_id / empty source_id RPF1/RPF2 rejection leaks 0 bytes under -gc none LSan,
+	//     and .recorded_sequence / .monotonic_manual live order-violation branches fail atomically.
+	mut body_empty_sid := build_rpf1_body('', 'cam_front', 'dev.ok', .external_device,
+		7, 1, 100_000_000, 0, 0, 0, u8(quality.Status.valid), u8(quality.Reason.ok), pay)!
+	defer {
+		unsafe { body_empty_sid.free() }
+	}
+	mut body_empty_src := build_rpf1_body('s0', 'cam_front', '', .external_device, 7, 1,
+		100_000_000, 0, 0, 0, u8(quality.Status.valid), u8(quality.Reason.ok), pay)!
+	defer {
+		unsafe { body_empty_src.free() }
+	}
+	mut recs_esid := [e0, body_empty_sid]
+	defer {
+		unsafe { (&array(&recs_esid)).free() }
+	}
+	hardening_write_raw_journal(jpath, jcfg, recs_esid)!
+	mut cur_esid := r_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_esid.destroy()
+	}
+	mut es0, eg0 := cur_esid.next(&ctx, mut r_live)!
+	assert eg0
+	es0.destroy()
+	if mut es1, _ := cur_esid.next(&ctx, mut r_live) {
+		es1.destroy()
+		assert false, 'empty sensor_id must fail cur.next() with err_corrupt_recording'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+	mut recs_esrc := [e0, body_empty_src]
+	defer {
+		unsafe { (&array(&recs_esrc)).free() }
+	}
+	hardening_write_raw_journal(jpath, jcfg, recs_esrc)!
+	mut cur_esrc := r_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_esrc.destroy()
+	}
+	mut er0, erg0 := cur_esrc.next(&ctx, mut r_live)!
+	assert erg0
+	er0.destroy()
+	if mut er1, _ := cur_esrc.next(&ctx, mut r_live) {
+		er1.destroy()
+		assert false, 'empty source_id must fail cur.next() with err_corrupt_recording'
+	} else {
+		assert errors.code_of(err) == err_corrupt_recording
+		errors.destroy_error(err)
+	}
+
+	// .recorded_sequence live order violation (seq 1 after seq 1) fails with err_order_violation.
+	jpath_seq := make_test_temp_journal_path('robotics_replay_r4_seq')
+	defer {
+		if os.exists(jpath_seq) {
+			os.rm(jpath_seq) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath_seq.free() }
+	}
+	cfg_seq := RecordingConfig{
+		...cfg
+		recording_id:      'rec-r4-seq'
+		order:             .recorded_sequence
+		max_payload_bytes: 64
+	}
+	jcfg_seq := replay_journal_config(cfg_seq)!
+	mut r_seq := open_recording_file(jpath_seq, cfg_seq, []u8{})!
+	defer {
+		r_seq.destroy()
+	}
+	mut fs0 := make_test_frame('sq0', 7, 100_000_000, 5, pay)!
+	defer {
+		fs0.destroy()
+	}
+	mut fs1 := make_test_frame('sq1', 7, 200_000_000, 6, pay)!
+	defer {
+		fs1.destroy()
+	}
+	mut fs_bad := make_test_frame('sq1', 7, 200_000_000, 5, pay)!
+	defer {
+		fs_bad.destroy()
+	}
+	_ = r_seq.append(&ctx, &fs0)!
+	_ = r_seq.append(&ctx, &fs1)!
+	r_seq.sync()!
+	mut esq0 := encode_frame_record(&fs0, cfg_seq.recording_id, cfg_seq.schema_version,
+		0, cfg_seq.auth_mode, []u8{})!
+	defer {
+		unsafe { esq0.free() }
+	}
+	mut esq_bad := encode_frame_record(&fs_bad, cfg_seq.recording_id, cfg_seq.schema_version,
+		1, cfg_seq.auth_mode, []u8{})!
+	defer {
+		unsafe { esq_bad.free() }
+	}
+	mut recs_sq := [esq0, esq_bad]
+	defer {
+		unsafe { (&array(&recs_sq)).free() }
+	}
+	hardening_write_raw_journal(jpath_seq, jcfg_seq, recs_sq)!
+	mut cur_sq := r_seq.open_cursor(0, vc_cfg)!
+	defer {
+		cur_sq.destroy()
+	}
+	mut osq0, gsq0 := cur_sq.next(&ctx, mut r_seq)!
+	assert gsq0
+	osq0.destroy()
+	if mut osq1, _ := cur_sq.next(&ctx, mut r_seq) {
+		osq1.destroy()
+		assert false, 'recorded_sequence live order regression must fail'
+	} else {
+		assert errors.code_of(err) == err_order_violation
+		errors.destroy_error(err)
+	}
+	assert cur_sq.position() == 1
+
+	// .monotonic_manual live order violation (mono_ns regresses) fails with err_order_violation.
+	wall := clock.from_v_time(time.unix(1700000000), .manual)!
+	mut mclk := clock.new_manual_clock(wall, 500_000_000)!
+	defer {
+		mclk.destroy()
+	}
+	mdom := mclk.domain_id()
+	jpath_man := make_test_temp_journal_path('robotics_replay_r4_man')
+	defer {
+		if os.exists(jpath_man) {
+			os.rm(jpath_man) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath_man.free() }
+	}
+	cfg_man := RecordingConfig{
+		...cfg
+		recording_id:      'rec-r4-man'
+		clock_domain:      .monotonic_manual
+		clock_domain_id:   mdom
+		order:             .observed_time_monotonic
+		max_payload_bytes: 64
+	}
+	jcfg_man := replay_journal_config(cfg_man)!
+	mut r_man_live := open_recording_file(jpath_man, cfg_man, []u8{})!
+	defer {
+		r_man_live.destroy()
+	}
+	t_m0 := provenance.from_instant(mclk.monotonic_now()!)!
+	mclk.advance(100 * time.millisecond)!
+	t_m1 := provenance.from_instant(mclk.monotonic_now()!)!
+	mclk.advance(100 * time.millisecond)!
+	t_m2 := provenance.from_instant(mclk.monotonic_now()!)!
+	cam_f := spatial.new_frame_id('cam_front')!
+	mut fm1 := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'm1'
+		frame:             cam_f
+		source_id:         'dev.m'
+		observed_at:       t_m1
+		received_at:       t_m1
+		sequence:          1
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	defer {
+		fm1.destroy()
+	}
+	mut fm2 := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'm2'
+		frame:             cam_f
+		source_id:         'dev.m'
+		observed_at:       t_m2
+		received_at:       t_m2
+		sequence:          2
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	defer {
+		fm2.destroy()
+	}
+	mut fm_reg := robotics.new_sensor_frame(robotics.SensorFrameSpec{
+		sensor_id:         'm2'
+		frame:             cam_f
+		source_id:         'dev.m'
+		observed_at:       t_m0
+		received_at:       t_m0
+		sequence:          2
+		quality:           quality.valid()
+		unit:              units.unit_byte()
+		max_payload_bytes: 64
+	}, pay)!
+	defer {
+		fm_reg.destroy()
+	}
+	_ = r_man_live.append(&ctx, &fm1)!
+	_ = r_man_live.append(&ctx, &fm2)!
+	r_man_live.sync()!
+	mut em1 := encode_frame_record(&fm1, cfg_man.recording_id, cfg_man.schema_version,
+		0, cfg_man.auth_mode, []u8{})!
+	defer {
+		unsafe { em1.free() }
+	}
+	mut em_reg := encode_frame_record(&fm_reg, cfg_man.recording_id, cfg_man.schema_version,
+		1, cfg_man.auth_mode, []u8{})!
+	defer {
+		unsafe { em_reg.free() }
+	}
+	mut recs_man := [em1, em_reg]
+	defer {
+		unsafe { (&array(&recs_man)).free() }
+	}
+	hardening_write_raw_journal(jpath_man, jcfg_man, recs_man)!
+	mut cur_man := r_man_live.open_cursor(0, vc_cfg)!
+	defer {
+		cur_man.destroy()
+	}
+	mut om0, gm0 := cur_man.next(&ctx, mut r_man_live)!
+	assert gm0
+	om0.destroy()
+	if mut om1, _ := cur_man.next(&ctx, mut r_man_live) {
+		om1.destroy()
+		assert false, 'monotonic_manual live order regression must fail'
+	} else {
+		assert errors.code_of(err) == err_order_violation
+		errors.destroy_error(err)
+	}
+	assert cur_man.position() == 1
+}

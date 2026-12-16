@@ -9,6 +9,7 @@ import base.errors
 import geometry
 import geometry.spatial
 import kernels.units
+import math
 import observations.provenance
 import observations.quality
 import observations.uncertainty
@@ -444,7 +445,7 @@ pub fn (mut t TransformTree) update_transform(tt &TimedTransform) ! {
 	if t.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized transform tree')
 	}
-	if !tt.is_valid() {
+	if tt == unsafe { nil } || !tt.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized timed transform')
 	}
 	tr := tt.transform()
@@ -466,6 +467,41 @@ pub fn (mut t TransformTree) update_transform(tt &TimedTransform) ! {
 	}
 	t.state.upsert_edge(tr.parent_frame(), tr.child_frame(), tr, obs, qual, has_unc, unc,
 		false)!
+}
+
+fn translate_spatial_err(err IError) IError {
+	errors.destroy_error(err)
+	return errors.new_literal(err_invalid_input, .invalid_input, 'invalid or overflowing spatial transform')
+}
+
+fn sample_time_span_f64(earlier provenance.SampleTime, later provenance.SampleTime) !f64 {
+	if d := earlier.age_at(later) {
+		return f64(i64(d))
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code != provenance.err_overflow {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute transform timestamp span')
+		}
+	}
+	if m1 := later.monotonic_ns() {
+		if m0 := earlier.monotonic_ns() {
+			if m1 >= m0 {
+				return f64(m1 - m0)
+			}
+		}
+	} else if w1 := later.wall() {
+		if w0 := earlier.wall() {
+			mut sec_diff := u64(w1.unix_seconds()) - u64(w0.unix_seconds())
+			mut nsec_diff := w1.nanoseconds() - w0.nanoseconds()
+			if nsec_diff < 0 {
+				nsec_diff += 1_000_000_000
+				sec_diff -= 1
+			}
+			return f64(sec_diff) * 1e9 + f64(nsec_diff)
+		}
+	}
+	return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute wide transform timestamp span')
 }
 
 fn (st &TreeState) resolve_edge_at(edge_idx int, at provenance.SampleTime) !(spatial.Transform, quality.Quality, bool, time.Duration) {
@@ -506,11 +542,38 @@ fn (st &TreeState) resolve_edge_at(edge_idx int, at provenance.SampleTime) !(spa
 
 	s0 := edge.history[bracket_lo].state
 	s1 := edge.history[bracket_lo + 1].state
-	age0 := s0.obs_at.age_at(at)!
+	mut age0 := time.Duration(0)
+	mut age0_ovf := false
+	if a0 := s0.obs_at.age_at(at) {
+		age0 = a0
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			age0_ovf = true
+		} else {
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute edge age')
+		}
+	}
 
 	if st.cfg.lookup_policy == .nearest_within_tolerance {
-		d1 := at.age_at(s1.obs_at)!
-		if i64(age0) <= i64(d1) {
+		mut d1 := time.Duration(0)
+		mut d1_ovf := false
+		if dd1 := at.age_at(s1.obs_at) {
+			d1 = dd1
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == provenance.err_overflow {
+				d1_ovf = true
+			} else {
+				return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute nearest sample delta')
+			}
+		}
+		if age0_ovf && d1_ovf {
+			return errors.new_literal(err_extrapolation_forbidden, .conflict, 'nearest sample exceeds max_time_tolerance')
+		}
+		if !age0_ovf && (d1_ovf || i64(age0) <= i64(d1)) {
 			if i64(age0) > i64(st.cfg.max_time_tolerance) {
 				return errors.new_literal(err_extrapolation_forbidden, .conflict, 'nearest sample exceeds max_time_tolerance')
 			}
@@ -525,19 +588,43 @@ fn (st &TreeState) resolve_edge_at(edge_idx int, at provenance.SampleTime) !(spa
 		return s1.tr_val, s1.qual_val, false, time.Duration(0)
 	}
 
-	if i64(age0) > i64(st.cfg.max_age) {
+	if age0_ovf || i64(age0) > i64(st.cfg.max_age) {
 		return errors.new_literal(err_stale_transform, .timeout, 'edge age exceeds max_age')
 	}
-	dt := s0.obs_at.age_at(s1.obs_at)!
-	alpha := f64(i64(age0)) / f64(i64(dt))
+	dt_f64 := sample_time_span_f64(s0.obs_at, s1.obs_at)!
+	if !math.is_finite(dt_f64) || dt_f64 <= 0.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid interpolation time span')
+	}
+	d1_f64 := sample_time_span_f64(at, s1.obs_at)!
+	if !math.is_finite(d1_f64) || d1_f64 < 0.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid upper interpolation time span')
+	}
+	mut w0 := d1_f64 / dt_f64
+	mut w1 := f64(i64(age0)) / dt_f64
+	if w0 < 0.0 {
+		w0 = 0.0
+	} else if w0 > 1.0 {
+		w0 = 1.0
+	}
+	if w1 < 0.0 {
+		w1 = 0.0
+	} else if w1 > 1.0 {
+		w1 = 1.0
+	}
 	p0 := s0.tr_val.translation()
 	p1 := s1.tr_val.translation()
-	px := (1.0 - alpha) * p0.x() + alpha * p1.x()
-	py := (1.0 - alpha) * p0.y() + alpha * p1.y()
-	pz := (1.0 - alpha) * p0.z() + alpha * p1.z()
-	p_interp := geometry.new_point3(px, py, pz, st.cfg.unit)!
-	q_interp := s0.tr_val.rotation().slerp(s1.tr_val.rotation(), alpha)!
-	tr_interp := spatial.new_transform(edge.parent, edge.child, p_interp, q_interp)!
+	px := w0 * p0.x() + w1 * p1.x()
+	py := w0 * p0.y() + w1 * p1.y()
+	pz := w0 * p0.z() + w1 * p1.z()
+	p_interp := geometry.new_point3(px, py, pz, st.cfg.unit) or {
+		return translate_spatial_err(err)
+	}
+	q_interp := s0.tr_val.rotation().slerp(s1.tr_val.rotation(), w1) or {
+		return translate_spatial_err(err)
+	}
+	tr_interp := spatial.new_transform(edge.parent, edge.child, p_interp, q_interp) or {
+		return translate_spatial_err(err)
+	}
 	q_comb := quality.combine(s0.qual_val, s1.qual_val)!
 	q_final := q_comb.with_flags(quality.flag_interpolated)!
 	return tr_interp, q_final, true, age0
@@ -627,7 +714,9 @@ fn (st &TreeState) lookup_locked(target_frame spatial.FrameId, source_frame spat
 
 	for i := lca_src - 1; i >= 0; i-- {
 		edge_tr, edge_q, edge_interp, edge_age := st.resolve_edge_at(src_edges[i], at)!
-		acc = acc.compose(edge_tr)!
+		acc = acc.compose(edge_tr) or {
+			return translate_spatial_err(err)
+		}
 		comb_q = quality.combine(comb_q, edge_q)!
 		if edge_interp {
 			any_interp = true
@@ -642,7 +731,9 @@ fn (st &TreeState) lookup_locked(target_frame spatial.FrameId, source_frame spat
 		for j := lca_tgt - 1; j >= 0; j-- {
 			edge_tr, edge_q, edge_interp, edge_age := st.resolve_edge_at(tgt_edges[j],
 				at)!
-			tgt_to_lca = tgt_to_lca.compose(edge_tr)!
+			tgt_to_lca = tgt_to_lca.compose(edge_tr) or {
+				return translate_spatial_err(err)
+			}
 			comb_q = quality.combine(comb_q, edge_q)!
 			if edge_interp {
 				any_interp = true
@@ -651,8 +742,12 @@ fn (st &TreeState) lookup_locked(target_frame spatial.FrameId, source_frame spat
 				max_age = edge_age
 			}
 		}
-		lca_to_tgt := tgt_to_lca.inverse()!
-		acc = lca_to_tgt.compose(acc)!
+		lca_to_tgt := tgt_to_lca.inverse() or {
+			return translate_spatial_err(err)
+		}
+		acc = lca_to_tgt.compose(acc) or {
+			return translate_spatial_err(err)
+		}
 	}
 
 	return LookupResult{
@@ -687,7 +782,9 @@ pub fn (mut t TransformTree) transform_point(target_frame spatial.FrameId, p geo
 		|| p.unit().scale() != res.transform.unit().scale() {
 		return errors.new_literal(err_unit_mismatch, .conflict, 'point unit mismatches tree unit')
 	}
-	return res.transform.apply_point(p, point_frame)
+	return res.transform.apply_point(p, point_frame) or {
+		return translate_spatial_err(err)
+	}
 }
 
 // can_transform reports whether lookup(target_frame, source_frame, at) succeeds without mutating tree state.

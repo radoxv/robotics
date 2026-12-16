@@ -184,7 +184,11 @@ pub fn (r &MapRef) is_fresh_at(now provenance.SampleTime) !bool {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
 	}
 	age := r.updated_val.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'map ref updated_at is in the future relative to now')
 	}
 	return i64(age) <= i64(r.max_age_val)
@@ -285,6 +289,9 @@ pub fn (v &OccupancyView) cell_to_world(gx int, gy int) !(f64, f64) {
 	}
 	wx := v.origin_x + (f64(gx) + 0.5) * v.res_val
 	wy := v.origin_y + (f64(gy) + 0.5) * v.res_val
+	if !math.is_finite(wx) || !math.is_finite(wy) {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'cell world coordinates overflow f64')
+	}
 	return wx, wy
 }
 
@@ -316,6 +323,9 @@ pub fn (v &OccupancyView) world_to_cell(wx f64, wy f64) !(int, int) {
 	}
 	if !math.is_finite(wx) || !math.is_finite(wy) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'world coordinates must be finite')
+	}
+	if wx < v.origin_x || wy < v.origin_y {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'world coordinates out of grid bounds')
 	}
 	fx := math.floor((wx - v.origin_x) / v.res_val)
 	fy := math.floor((wy - v.origin_y) / v.res_val)
@@ -366,7 +376,11 @@ pub fn (v &OccupancyView) is_fresh_at(now provenance.SampleTime) !bool {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
 	}
 	age := v.updated_val.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'occupancy view updated_at is in the future relative to now')
 	}
 	return i64(age) <= i64(v.max_age_val)
@@ -623,7 +637,11 @@ pub fn (pc &PointCloud) is_fresh_at(now provenance.SampleTime) !bool {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
 	}
 	age := pc.obs_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'point cloud observed_at is in the future relative to now')
 	}
 	return i64(age) <= i64(pc.max_age_val)
@@ -930,6 +948,9 @@ pub fn (mut m OccupancyMap) integrate_point_cloud(cloud &PointCloud, now provena
 	next_rev := m.state.rev.next()!
 	mut updated := 0
 	for i := 0; i < cloud.xs.len; i++ {
+		if cloud.xs[i] < m.state.cfg.origin_x || cloud.ys[i] < m.state.cfg.origin_y {
+			continue
+		}
 		fx := math.floor((cloud.xs[i] - m.state.cfg.origin_x) / m.state.cfg.resolution)
 		fy := math.floor((cloud.ys[i] - m.state.cfg.origin_y) / m.state.cfg.resolution)
 		if !math.is_finite(fx) || !math.is_finite(fy) || fx < 0.0 || fy < 0.0
@@ -1007,7 +1028,11 @@ pub fn (mut m OccupancyMap) snapshot(now provenance.SampleTime) !OccupancyView {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
 	}
 	age := m.state.updated_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return errors.new_literal(err_stale_map, .timeout, 'occupancy map is stale')
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'occupancy map updated_at is in the future relative to now')
 	}
 	if i64(age) > i64(m.state.cfg.max_age) {

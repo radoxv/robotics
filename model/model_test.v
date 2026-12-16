@@ -436,3 +436,238 @@ fn test_mismatched_joint_origin_frames_and_empty_urdf_limit_rejected() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn hardening_parse_urdf_str(xml string) !RobotModel {
+	raw := xml.bytes()
+	defer {
+		unsafe { raw.free() }
+	}
+	mut ref := &ModelRef{}
+	unsafe {
+		*ref = new_model_ref(ModelRefSpec{
+			model_id:          'm-hardening'
+			version:           '1.0.0'
+			source_path:       '/models/hardening.urdf'
+			digest:            inspect.sha256_bytes(raw)
+			provenance_issuer: 'ci'
+			schema_version:    schema.SchemaVersion{
+				major: 1
+				minor: 0
+			}
+		}) or {
+			free(ref)
+			return err
+		}
+	}
+	defer {
+		ref.destroy()
+		unsafe { free(ref) }
+	}
+	return parse_urdf_subset(raw, ref, default_parse_limits())
+}
+
+fn test_hardening_urdf_structural_bugs_and_affine_unit_mismatch() ! {
+	// K1a: Trailing element after </robot> must fail with err_parse_failed.
+	if mut m := hardening_parse_urdf_str('<robot name="r"><link name="base"/></robot><injected/>') {
+		m.destroy()
+		assert false, 'trailing XML element after </robot> must fail'
+	} else {
+		assert errors.code_of(err) == err_parse_failed
+		errors.destroy_error(err)
+	}
+
+	// K1b: Self-closing <inertial/> must NOT leave in_inertial=true so sibling <visual> tags
+	//      cannot smuggle mass/inertia attributes into the link.
+	urdf_sc_inertial := '<robot name="r"><link name="base"><inertial/><visual><mass value="2.0"/><inertia ixx="1.0" iyy="1.0" izz="1.0"/></visual></link></robot>'
+	if mut m := hardening_parse_urdf_str(urdf_sc_inertial) {
+		m.destroy()
+		assert false, 'self-closing <inertial/> must not stay active into sibling tags'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// K1c: Nested <link> inside <link> and nested <joint> inside <joint> must fail with err_parse_failed.
+	if mut m := hardening_parse_urdf_str('<robot name="r"><link name="base"><link name="inner"/></link></robot>') {
+		m.destroy()
+		assert false, 'nested <link> inside <link> must fail'
+	} else {
+		assert errors.code_of(err) == err_parse_failed
+		errors.destroy_error(err)
+	}
+	urdf_nested_joint := '<robot name="r"><link name="a"/><link name="b"/><joint name="j1" type="fixed"><parent link="a"/><child link="b"/><joint name="j2" type="fixed"/></joint></robot>'
+	if mut m := hardening_parse_urdf_str(urdf_nested_joint) {
+		m.destroy()
+		assert false, 'nested <joint> inside <joint> must fail'
+	} else {
+		assert errors.code_of(err) == err_parse_failed
+		errors.destroy_error(err)
+	}
+
+	// K1d: Standard ROS 2 / Gazebo extension wrappers (<ros2_control><joint>, <gazebo><link>)
+	//      outside active <link>/<joint> elements must still parse cleanly.
+	urdf_ros2_ext := '<robot name="r"><link name="base"/><link name="arm"/><joint name="j1" type="fixed"><parent link="base"/><child link="arm"/></joint><ros2_control name="ctrl" type="system"><joint name="j1"><command_interface name="position"/></joint></ros2_control><gazebo><link name="base"/></gazebo></robot>'
+	mut m_ext := hardening_parse_urdf_str(urdf_ros2_ext)!
+	defer {
+		m_ext.destroy()
+	}
+	assert m_ext.link_count() == 2 && m_ext.joint_count() == 1
+
+	// K2: validate_joint_state must reject affine unit offset mismatch (position, velocity, and effort).
+	f_a := robotics.new_frame_id('ka')!
+	f_b := robotics.new_frame_id('kb')!
+	mut links := [
+		LinkSpec{
+			name:  'ka'
+			frame: f_a
+		},
+		LinkSpec{
+			name:  'kb'
+			frame: f_b
+		},
+	]
+	defer {
+		unsafe { links.free() }
+	}
+	tr_ab := spatial.new_transform(f_a, f_b, geometry.new_point3(0.0, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut joints := [
+		JointSpecInput{
+			name:          'j_rev'
+			kind:          .revolute
+			parent_link:   'ka'
+			child_link:    'kb'
+			origin:        tr_ab
+			axis_x:        0.0
+			axis_y:        0.0
+			axis_z:        1.0
+			limits:        JointLimits{
+				kind:         .bounded_active
+				lower:        -1.0
+				upper:        1.0
+				max_velocity: 2.0
+				max_effort:   5.0
+			}
+			position_unit: units.unit_scalar()
+			velocity_unit: units.unit_scalar()
+			effort_unit:   units.unit_scalar()
+		},
+	]
+	defer {
+		unsafe { joints.free() }
+	}
+	mut dummy := [u8(7)]
+	defer {
+		unsafe { dummy.free() }
+	}
+	mut ref := new_model_ref(ModelRefSpec{
+		model_id:          'm-aff'
+		version:           '1.0.0'
+		source_path:       '/models/aff.urdf'
+		digest:            inspect.sha256_bytes(dummy)
+		provenance_issuer: 'ci'
+		schema_version:    schema.SchemaVersion{
+			major: 1
+			minor: 0
+		}
+	})!
+	defer {
+		ref.destroy()
+	}
+	mut mdl := new_robot_model(&ref, 'ka', links, joints, default_parse_limits())!
+	defer {
+		mdl.destroy()
+	}
+	t0 := provenance.from_device_clock(7, 1000)!
+	affine_scalar := units.new_unit(units.unit_scalar().dimension(), 1.0, 10.0)!
+	mut bad_samples := [
+		robotics.JointSampleSpec{
+			name:          'j_rev'
+			kind:          .revolute
+			has_position:  true
+			position:      0.5
+			position_unit: affine_scalar
+			quality:       quality.valid()
+		},
+	]
+	defer {
+		unsafe { bad_samples.free() }
+	}
+	mut js := robotics.new_joint_state(robotics.JointStateConfig{
+		robot_id:    'bot'
+		frame:       f_a
+		observed_at: t0
+		quality:     quality.valid()
+		revision:    1
+		max_joints:  4
+	}, bad_samples)!
+	defer {
+		js.destroy()
+	}
+	if _ := mdl.validate_joint_state(&js) {
+		assert false, 'affine position unit offset mismatch must fail with err_unit_mismatch'
+	} else {
+		assert errors.code_of(err) == err_unit_mismatch
+		errors.destroy_error(err)
+	}
+	mut bad_vel_samples := [
+		robotics.JointSampleSpec{
+			name:          'j_rev'
+			kind:          .revolute
+			has_velocity:  true
+			velocity:      0.5
+			velocity_unit: affine_scalar
+			quality:       quality.valid()
+		},
+	]
+	defer {
+		unsafe { bad_vel_samples.free() }
+	}
+	mut js_vel := robotics.new_joint_state(robotics.JointStateConfig{
+		robot_id:    'bot'
+		frame:       f_a
+		observed_at: t0
+		quality:     quality.valid()
+		revision:    2
+		max_joints:  4
+	}, bad_vel_samples)!
+	defer {
+		js_vel.destroy()
+	}
+	if _ := mdl.validate_joint_state(&js_vel) {
+		assert false, 'affine velocity unit offset mismatch must fail with err_unit_mismatch'
+	} else {
+		assert errors.code_of(err) == err_unit_mismatch
+		errors.destroy_error(err)
+	}
+	mut bad_eff_samples := [
+		robotics.JointSampleSpec{
+			name:        'j_rev'
+			kind:        .revolute
+			has_effort:  true
+			effort:      0.5
+			effort_unit: affine_scalar
+			quality:     quality.valid()
+		},
+	]
+	defer {
+		unsafe { bad_eff_samples.free() }
+	}
+	mut js_eff := robotics.new_joint_state(robotics.JointStateConfig{
+		robot_id:    'bot'
+		frame:       f_a
+		observed_at: t0
+		quality:     quality.valid()
+		revision:    3
+		max_joints:  4
+	}, bad_eff_samples)!
+	defer {
+		js_eff.destroy()
+	}
+	if _ := mdl.validate_joint_state(&js_eff) {
+		assert false, 'affine effort unit offset mismatch must fail with err_unit_mismatch'
+	} else {
+		assert errors.code_of(err) == err_unit_mismatch
+		errors.destroy_error(err)
+	}
+}

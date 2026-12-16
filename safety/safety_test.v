@@ -157,6 +157,10 @@ fn make_safety_cfg(mut env SafetyTestEnv, max_diags int) SupervisorConfig {
 }
 
 fn make_tracked_world_snapshot(t0 provenance.SampleTime) !world.WorldSnapshot {
+	return make_tracked_world_snapshot_ext(t0)
+}
+
+fn make_tracked_world_snapshot_ext(t0 provenance.SampleTime) !world.WorldSnapshot {
 	root := robotics.new_frame_id('world')!
 	map_f := robotics.new_frame_id('map')!
 	base_f := robotics.new_frame_id('base_link')!
@@ -230,7 +234,7 @@ fn make_tracked_world_snapshot(t0 provenance.SampleTime) !world.WorldSnapshot {
 			max_estimates:       8
 			max_missing:         8
 			max_observation_age: 2 * time.second
-			clock_domain:        .monotonic_manual
+			clock_domain:        t0.domain()
 			clock_domain_id:     t0.domain_id()
 		})!,
 	]
@@ -809,4 +813,175 @@ fn test_equal_timestamp_precedence_effective_max_age_and_reentrant_clock() ! {
 	}
 	assert dec.is_allowed()
 	assert clk_ctx.calls > 0
+}
+
+fn assert_status_not_permissive_at(st &SafetyStatus, now provenance.SampleTime) ! {
+	perm := st.is_permissive_at(now)!
+	assert !perm
+}
+
+fn test_hardening_overflow_staleness_and_equal_ts_non_nominal_quality() ! {
+	mut env := new_safety_test_env(false)!
+	defer {
+		env.destroy()
+	}
+	mut obs := new_safety_observer(make_safety_cfg(mut env, 8))!
+	defer {
+		obs.destroy()
+	}
+
+	// S1: Extreme staleness exceeding max_i64 ns (provenance.err_overflow) must fail closed
+	//     to .unknown_fail_closed for nominal/reduced_speed and preserve .stop_required/.fault_latched.
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+
+	mut st_nom := new_safety_status(SafetyStatusSpec{
+		supervisor_id: 'plc-ovf'
+		origin:        .independent_plc
+		state:         .nominal_observed
+		observed_at:   t0
+		max_age:       500 * time.millisecond
+		quality:       quality.valid()
+		estop_engaged: false
+		reason_code:   'nominal'
+	})!
+	defer {
+		st_nom.destroy()
+	}
+	mut ev_nom := st_nom.evaluate_at(t_far)!
+	defer {
+		ev_nom.destroy()
+	}
+	assert ev_nom.state() == .unknown_fail_closed
+	assert_status_not_permissive_at(&st_nom, t_far)!
+
+	mut st_stop := new_safety_status(SafetyStatusSpec{
+		supervisor_id: 'plc-ovf'
+		origin:        .independent_plc
+		state:         .stop_required
+		observed_at:   t0
+		max_age:       500 * time.millisecond
+		quality:       quality.valid()
+		estop_engaged: true
+		reason_code:   'estop_latched'
+	})!
+	defer {
+		st_stop.destroy()
+	}
+	mut ev_stop := st_stop.evaluate_at(t_far)!
+	defer {
+		ev_stop.destroy()
+	}
+	assert ev_stop.state() == .stop_required
+	assert ev_stop.estop_engaged()
+	assert_status_not_permissive_at(&st_stop, t_far)!
+
+	obs.ingest_supervisor_status(env.write_ok, &st_nom)!
+	mut st_obs_far := obs.status(t_far)!
+	defer {
+		st_obs_far.destroy()
+	}
+	assert st_obs_far.state() == .unknown_fail_closed
+
+	// evaluate_action with extremely stale supervisor must deny and record audit entry (not fail with error).
+	mut ws_far := make_tracked_world_snapshot_ext(t_far)!
+	defer {
+		ws_far.destroy()
+	}
+	mut roles := ['operator']
+	defer {
+		unsafe { (&array(&roles)).free() }
+	}
+	req := policy.PolicyRequest{
+		principal: security.Principal{
+			subject:   'planner'
+			issuer:    'auth.local'
+			tenant_id: 't1'
+			roles:     roles
+		}
+		action:    security.Action{
+			verb: 'move.plan'
+		}
+		resource:  security.ResourceRef{
+			kind:      'robot'
+			tenant_id: 't1'
+			path:      '/robotics/arm1/joint'
+		}
+	}
+	mut dec_far := obs.evaluate_action(&req, &ws_far, t_far)!
+	defer {
+		dec_far.destroy()
+	}
+	assert !dec_far.is_allowed()
+	assert dec_far.status_ref().state() == .unknown_fail_closed
+	assert dec_far.diagnostic_ref().audit_seq() == 1
+
+	// S2: Equal-timestamp non-nominal quality status (effectively .unknown_fail_closed)
+	//     cannot be relaxed to permissive nominal quality at the same timestamp.
+	mut obs2 := new_safety_observer(make_safety_cfg(mut env, 4))!
+	defer {
+		obs2.destroy()
+	}
+	mut st_bad_q := new_safety_status(SafetyStatusSpec{
+		supervisor_id: 'plc-q'
+		origin:        .independent_plc
+		state:         .nominal_observed
+		observed_at:   t0
+		max_age:       500 * time.millisecond
+		quality:       quality.bad(.sensor_fault)!
+		estop_engaged: false
+		reason_code:   'sensor_bad'
+	})!
+	defer {
+		st_bad_q.destroy()
+	}
+	obs2.ingest_supervisor_status(env.write_ok, &st_bad_q)!
+	mut st_q0 := obs2.status(t0)!
+	defer {
+		st_q0.destroy()
+	}
+	assert st_q0.state() == .unknown_fail_closed
+	if _ := obs2.ingest_supervisor_status(env.write_ok, &st_nom) {
+		assert false, 'equal-timestamp nominal valid status must not relax non-nominal fail-closed status'
+	} else {
+		assert errors.code_of(err) == err_non_monotonic_time
+		errors.destroy_error(err)
+	}
+	mut st_q1 := obs2.status(t0)!
+	defer {
+		st_q1.destroy()
+	}
+	assert st_q1.state() == .unknown_fail_closed
+
+	// S3: Equal-timestamp nominal status cannot extend max_age (100ms -> 500ms must be rejected).
+	mut obs3 := new_safety_observer(make_safety_cfg(mut env, 4))!
+	defer {
+		obs3.destroy()
+	}
+	mut st_short := new_safety_status(SafetyStatusSpec{
+		supervisor_id: 'plc-age'
+		origin:        .independent_plc
+		state:         .nominal_observed
+		observed_at:   t0
+		max_age:       100 * time.millisecond
+		quality:       quality.valid()
+		estop_engaged: false
+		reason_code:   'short_ttl'
+	})!
+	defer {
+		st_short.destroy()
+	}
+	obs3.ingest_supervisor_status(env.write_ok, &st_short)!
+	if _ := obs3.ingest_supervisor_status(env.write_ok, &st_nom) {
+		assert false, 'equal-timestamp status must not extend max_age'
+	} else {
+		assert errors.code_of(err) == err_non_monotonic_time
+		errors.destroy_error(err)
+	}
+	t_200ms := provenance.from_device_clock(7, u64(100) + u64(200_000_000))!
+	mut st_exp200 := obs3.status(t_200ms)!
+	defer {
+		st_exp200.destroy()
+	}
+	assert st_exp200.state() == .unknown_fail_closed
 }

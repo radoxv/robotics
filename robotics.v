@@ -430,6 +430,10 @@ pub fn (js &JointState) is_fresh_at(now provenance.SampleTime, max_age time.Dura
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
 	}
 	return js.state.obs_at.is_fresh_at(now, max_age) or {
+		if errors.code_of(err) == provenance.err_overflow {
+			errors.destroy_error(err)
+			return false
+		}
 		return translate_provenance_err(err)
 	}
 }
@@ -708,6 +712,10 @@ pub fn (sf &SensorFrame) is_fresh_at(now provenance.SampleTime, max_age time.Dur
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid now timestamp')
 	}
 	return sf.state.obs_at.is_fresh_at(now, max_age) or {
+		if errors.code_of(err) == provenance.err_overflow {
+			errors.destroy_error(err)
+			return false
+		}
 		return translate_provenance_err(err)
 	}
 }
@@ -927,6 +935,10 @@ pub fn check_freshness(observed provenance.SampleTime, now provenance.SampleTime
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch in freshness check')
 	}
 	age := observed.age_at(now) or {
+		if errors.code_of(err) == provenance.err_overflow {
+			errors.destroy_error(err)
+			return errors.new_literal(err_stale_data, .timeout, 'observation age exceeds max_age')
+		}
 		return translate_provenance_err(err)
 	}
 	if i64(age) > i64(policy.max_age) {

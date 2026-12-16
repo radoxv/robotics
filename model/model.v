@@ -1124,36 +1124,40 @@ fn handle_urdf_open_tag(mut ps UrdfParseState, tag_name string, attrs []XmlAttr,
 			return errors.new_literal(err_parse_failed, .corrupt, 'robot must be the unique root XML element')
 		}
 		ps.saw_robot = true
-	} else if !ps.saw_robot {
+	} else if !ps.saw_robot || ps.tag_stack.len == 0 {
 		return errors.new_literal(err_parse_failed, .corrupt, 'expected <robot> root element')
-	} else if tag_name == 'link' && ps.tag_stack.len == 1 {
+	} else if tag_name == 'link' {
 		if ps.cur_link.active || ps.cur_joint.active {
 			return errors.new_literal(err_parse_failed, .corrupt, 'nested link or joint not allowed')
 		}
-		lname := find_attr(attrs, 'name') or {
-			return errors.new_literal(err_parse_failed, .corrupt, 'link missing name attribute')
-		}
-		if self_closing {
-			if ps.link_specs.len >= limits.max_links {
-				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'links exceed max_links')
+		if ps.tag_stack.len == 1 {
+			lname := find_attr(attrs, 'name') or {
+				return errors.new_literal(err_parse_failed, .corrupt, 'link missing name attribute')
 			}
-			frame := robotics.new_frame_id(lname) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_invalid_input, .invalid_input, 'invalid link frame id')
-			}
-			ps.link_specs << LinkSpec{
-				name:  lname.clone()
-				frame: frame
-			}
-		} else {
-			ps.cur_link = UrdfLinkBuilder{
-				active: true
-				name:   lname.clone()
+			if self_closing {
+				if ps.link_specs.len >= limits.max_links {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'links exceed max_links')
+				}
+				frame := robotics.new_frame_id(lname) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_invalid_input, .invalid_input, 'invalid link frame id')
+				}
+				ps.link_specs << LinkSpec{
+					name:  lname.clone()
+					frame: frame
+				}
+			} else {
+				ps.cur_link = UrdfLinkBuilder{
+					active: true
+					name:   lname.clone()
+				}
 			}
 		}
 	} else if tag_name == 'inertial' && ps.cur_link.active {
-		ps.cur_link.in_inertial = true
 		ps.cur_link.has_inertia = true
+		if !self_closing {
+			ps.cur_link.in_inertial = true
+		}
 	} else if tag_name == 'mass' && ps.cur_link.active && ps.cur_link.in_inertial {
 		m_str := find_attr(attrs, 'value') or {
 			return errors.new_literal(err_parse_failed, .corrupt, 'mass missing value attribute')
@@ -1177,33 +1181,35 @@ fn handle_urdf_open_tag(mut ps UrdfParseState, tag_name string, attrs []XmlAttr,
 			x, y, z := parse_vec3_str(xyz_s)!
 			ps.cur_link.com_xyz = [x, y, z]!
 		}
-	} else if tag_name == 'joint' && ps.tag_stack.len == 1 {
+	} else if tag_name == 'joint' {
 		if ps.cur_link.active || ps.cur_joint.active {
 			return errors.new_literal(err_parse_failed, .corrupt, 'nested joint not allowed')
 		}
-		if self_closing {
-			return errors.new_literal(err_parse_failed, .corrupt, 'joint cannot be self-closing')
-		}
-		jname := find_attr(attrs, 'name') or {
-			return errors.new_literal(err_parse_failed, .corrupt, 'joint missing name attribute')
-		}
-		jtype := find_attr(attrs, 'type') or {
-			return errors.new_literal(err_parse_failed, .corrupt, 'joint missing type attribute')
-		}
-		kind := match jtype {
-			'fixed' { robotics.JointKind.fixed }
-			'revolute' { robotics.JointKind.revolute }
-			'continuous' { robotics.JointKind.continuous }
-			'prismatic' { robotics.JointKind.prismatic }
-			else {
-				return errors.new_literal(err_parse_failed, .corrupt, 'unsupported joint type')
+		if ps.tag_stack.len == 1 {
+			if self_closing {
+				return errors.new_literal(err_parse_failed, .corrupt, 'joint cannot be self-closing')
 			}
-		}
-		ps.cur_joint = UrdfJointBuilder{
-			active:   true
-			name:     jname.clone()
-			kind:     kind
-			axis_xyz: [1.0, 0.0, 0.0]!
+			jname := find_attr(attrs, 'name') or {
+				return errors.new_literal(err_parse_failed, .corrupt, 'joint missing name attribute')
+			}
+			jtype := find_attr(attrs, 'type') or {
+				return errors.new_literal(err_parse_failed, .corrupt, 'joint missing type attribute')
+			}
+			kind := match jtype {
+				'fixed' { robotics.JointKind.fixed }
+				'revolute' { robotics.JointKind.revolute }
+				'continuous' { robotics.JointKind.continuous }
+				'prismatic' { robotics.JointKind.prismatic }
+				else {
+					return errors.new_literal(err_parse_failed, .corrupt, 'unsupported joint type')
+				}
+			}
+			ps.cur_joint = UrdfJointBuilder{
+				active:   true
+				name:     jname.clone()
+				kind:     kind
+				axis_xyz: [1.0, 0.0, 0.0]!
+			}
 		}
 	} else if tag_name == 'parent' && ps.cur_joint.active {
 		plink := find_attr(attrs, 'link') or {
@@ -1667,9 +1673,13 @@ fn check_sample_against_joint(sample &robotics.JointSample, j &JointSpec) ! {
 	}
 	lim := j.limits()
 	if pos := sample.position() {
+		if !math.is_finite(pos) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'joint position must be finite')
+		}
 		ju := j.position_unit()
 		su := sample.position_unit()
-		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale() {
+		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale()
+			|| su.offset() != ju.offset() {
 			return errors.new_literal(err_unit_mismatch, .conflict, 'joint position unit mismatch')
 		}
 		if j.kind() != .continuous && (pos < lim.lower || pos > lim.upper) {
@@ -1677,9 +1687,13 @@ fn check_sample_against_joint(sample &robotics.JointSample, j &JointSpec) ! {
 		}
 	}
 	if vel := sample.velocity() {
+		if !math.is_finite(vel) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'joint velocity must be finite')
+		}
 		ju := j.velocity_unit()
 		su := sample.velocity_unit()
-		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale() {
+		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale()
+			|| su.offset() != ju.offset() {
 			return errors.new_literal(err_unit_mismatch, .conflict, 'joint velocity unit mismatch')
 		}
 		if math.abs(vel) > lim.max_velocity {
@@ -1687,9 +1701,13 @@ fn check_sample_against_joint(sample &robotics.JointSample, j &JointSpec) ! {
 		}
 	}
 	if eff := sample.effort() {
+		if !math.is_finite(eff) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'joint effort must be finite')
+		}
 		ju := j.effort_unit()
 		su := sample.effort_unit()
-		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale() {
+		if !su.dimension().equals(ju.dimension()) || su.scale() != ju.scale()
+			|| su.offset() != ju.offset() {
 			return errors.new_literal(err_unit_mismatch, .conflict, 'joint effort unit mismatch')
 		}
 		if math.abs(eff) > lim.max_effort {

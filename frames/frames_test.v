@@ -1,5 +1,6 @@
 module frames
 
+import base.clock
 import base.errors
 import geometry
 import geometry.spatial
@@ -474,4 +475,168 @@ fn test_transform_tree_concurrent_spawn_access() ! {
 	t_check := provenance.from_device_clock(1, 1_100_000_000)!
 	res := tree.lookup(f_map, f_cam, t_check)!
 	assert math.abs(res.transform.translation().z() - 0.5) < 1e-12
+}
+
+fn test_hardening_nil_guard_wide_gap_overflow_and_singular_compose() ! {
+	f_a := robotics.new_frame_id('ha')!
+	f_b := robotics.new_frame_id('hb')!
+	f_c := robotics.new_frame_id('hc')!
+	t0 := provenance.from_device_clock(7, u64(0))!
+	t_max := provenance.from_device_clock(7, max_u64)!
+	t_near0 := provenance.from_device_clock(7, u64(10))!
+	t_near_max := provenance.from_device_clock(7, max_u64 - u64(10))!
+	t_mid_ovf := provenance.from_device_clock(7, u64(max_i64) + u64(500))!
+
+	// F1: nil TimedTransform pointer fails closed with err_uninitialized (never segfaults).
+	mut t_nil := new_transform_tree(make_default_tree_cfg(.exact_only))!
+	defer {
+		t_nil.destroy()
+	}
+	if _ := t_nil.update_transform(unsafe { &TimedTransform(nil) }) {
+		assert false, 'nil TimedTransform must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	// F2a: nearest_within_tolerance across > max_i64 gap selects valid neighbor cleanly
+	//      and reports err_extrapolation_forbidden (not raw provenance.err_overflow) when both exceed tolerance.
+	mut cfg_near := make_default_tree_cfg(.nearest_within_tolerance)
+	cfg_near = TreeConfig{
+		...cfg_near
+		max_time_tolerance: 100 * time.nanosecond
+		max_age:            100 * time.nanosecond
+	}
+	mut t_near := new_transform_tree(cfg_near)!
+	defer {
+		t_near.destroy()
+	}
+	tr0 := spatial.new_transform(f_a, f_b, geometry.new_point3(1.0, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	tr1 := spatial.new_transform(f_a, f_b, geometry.new_point3(9.0, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut tt0 := new_timed_transform(tr0, t0, quality.valid())!
+	defer {
+		tt0.destroy()
+	}
+	mut tt1 := new_timed_transform(tr1, t_max, quality.valid())!
+	defer {
+		tt1.destroy()
+	}
+	t_near.update_transform(&tt0)!
+	t_near.update_transform(&tt1)!
+
+	r0 := t_near.lookup(f_a, f_b, t_near0)!
+	assert math.abs(r0.transform.translation().x() - 1.0) < 1e-12
+	r1 := t_near.lookup(f_a, f_b, t_near_max)!
+	assert math.abs(r1.transform.translation().x() - 9.0) < 1e-12
+	if _ := t_near.lookup(f_a, f_b, t_mid_ovf) {
+		assert false, 'out-of-tolerance wide-gap lookup must fail'
+	} else {
+		assert errors.code_of(err) == err_extrapolation_forbidden
+		errors.destroy_error(err)
+	}
+
+	// F2b: interpolate_linear_slerp across > max_i64 gap returns err_stale_transform when age0 overflows,
+	//      and computes accurate non-trivial alpha (0.25) and near-upper-endpoint weights.
+	mut cfg_lerp := make_default_tree_cfg(.interpolate_linear_slerp)
+	cfg_lerp = TreeConfig{
+		...cfg_lerp
+		max_age: 100 * time.nanosecond
+	}
+	mut t_lerp := new_transform_tree(cfg_lerp)!
+	defer {
+		t_lerp.destroy()
+	}
+	t_lerp.update_transform(&tt0)!
+	t_lerp.update_transform(&tt1)!
+	if _ := t_lerp.lookup(f_a, f_b, t_mid_ovf) {
+		assert false, 'overflowing age0 under interpolate_linear_slerp must fail stale'
+	} else {
+		assert errors.code_of(err) == err_stale_transform
+		errors.destroy_error(err)
+	}
+	r_lerp := t_lerp.lookup(f_a, f_b, t_near0)!
+	assert r_lerp.interpolated
+	assert math.is_finite(r_lerp.transform.translation().x())
+	assert math.abs(r_lerp.transform.translation().x() - 1.0) < 1e-9
+
+	// F2c: Near-upper-endpoint wide-span interpolation (0, max_i64, 2^63) preserves small w0 weight:
+	//      p0.x = 2^63, p1.x = 0 -> exact interpolated coordinate is 1.0 (not 0.0).
+	mut cfg_wide := make_default_tree_cfg(.interpolate_linear_slerp)
+	cfg_wide = TreeConfig{
+		...cfg_wide
+		max_age: time.Duration(max_i64)
+	}
+	mut t_wide := new_transform_tree(cfg_wide)!
+	defer {
+		t_wide.destroy()
+	}
+	t_2p63 := provenance.from_device_clock(7, u64(max_i64) + u64(1))!
+	t_2p63_m1 := provenance.from_device_clock(7, u64(max_i64))!
+	tr_w0 := spatial.new_transform(f_a, f_b, geometry.new_point3(9223372036854775808.0,
+		0.0, 0.0, units.unit_meter())!, spatial.quaternion_identity())!
+	tr_w1 := spatial.new_transform(f_a, f_b, geometry.new_point3(0.0, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut ttw0 := new_timed_transform(tr_w0, t0, quality.valid())!
+	defer {
+		ttw0.destroy()
+	}
+	mut ttw1 := new_timed_transform(tr_w1, t_2p63, quality.valid())!
+	defer {
+		ttw1.destroy()
+	}
+	t_wide.update_transform(&ttw0)!
+	t_wide.update_transform(&ttw1)!
+	r_upper := t_wide.lookup(f_a, f_b, t_2p63_m1)!
+	assert math.abs(r_upper.transform.translation().x() - 1.0) < 1e-9
+
+	// F2d: Wide wall_utc span (> 292 years, including negative pre-1970 unix_seconds) with alpha == 0.25.
+	w0 := provenance.from_wall(clock.new_timestamp(-5_000_000_000, 0, 0, .utc_z, 9, .system_utc)!)!
+	w_qtr := provenance.from_wall(clock.new_timestamp(-2_000_000_000, 0, 0, .utc_z, 9,
+		.system_utc)!)!
+	w1 := provenance.from_wall(clock.new_timestamp(7_000_000_000, 0, 0, .utc_z, 9, .system_utc)!)!
+	mut t_wall := new_transform_tree(cfg_wide)!
+	defer {
+		t_wall.destroy()
+	}
+	mut ttw_a := new_timed_transform(tr0, w0, quality.valid())!
+	defer {
+		ttw_a.destroy()
+	}
+	mut ttw_b := new_timed_transform(tr1, w1, quality.valid())!
+	defer {
+		ttw_b.destroy()
+	}
+	t_wall.update_transform(&ttw_a)!
+	t_wall.update_transform(&ttw_b)!
+	// alpha = 3e9 / 12e9 = 0.25 -> 0.75 * 1.0 + 0.25 * 9.0 = 3.0
+	r_wall := t_wall.lookup(f_a, f_b, w_qtr)!
+	assert r_wall.interpolated
+	assert math.abs(r_wall.transform.translation().x() - 3.0) < 1e-12
+
+	// F3: Overflowing rigid composition and transform_point fail closed with frames.err_invalid_input.
+	mut t_ovf := new_transform_tree(make_default_tree_cfg(.exact_only))!
+	defer {
+		t_ovf.destroy()
+	}
+	tr_big_ab := spatial.new_transform(f_a, f_b, geometry.new_point3(1e308, 0.0, 0.0,
+		units.unit_meter())!, spatial.quaternion_identity())!
+	tr_big_bc := spatial.new_transform(f_b, f_c, geometry.new_point3(1e308, 0.0, 0.0,
+		units.unit_meter())!, spatial.quaternion_identity())!
+	t_ovf.register_static(f_a, f_b, tr_big_ab, t0, quality.valid())!
+	t_ovf.register_static(f_b, f_c, tr_big_bc, t0, quality.valid())!
+	if _ := t_ovf.lookup(f_a, f_c, t0) {
+		assert false, 'overflowing transform composition must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	big_pt := geometry.new_point3(1e308, 0.0, 0.0, units.unit_meter())!
+	if _ := t_ovf.transform_point(f_a, big_pt, f_b, t0) {
+		assert false, 'overflowing transform_point must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
 }

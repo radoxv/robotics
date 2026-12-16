@@ -1500,3 +1500,156 @@ fn test_voxel_downsample_review_hardening() ! {
 	assert dst_ok.quality().severity() == quality.valid().severity()
 	assert dst_ok.max_age() == 100 * time.millisecond
 }
+
+fn assert_map_ref_not_fresh(r &MapRef, now provenance.SampleTime) ! {
+	fresh := r.is_fresh_at(now)!
+	assert !fresh
+}
+
+fn assert_occ_view_not_fresh(v &OccupancyView, now provenance.SampleTime) ! {
+	fresh := v.is_fresh_at(now)!
+	assert !fresh
+}
+
+fn assert_point_cloud_not_fresh(pc &PointCloud, now provenance.SampleTime) ! {
+	fresh := pc.is_fresh_at(now)!
+	assert !fresh
+}
+
+fn test_hardening_subnormal_underflow_cell_overflow_and_staleness_overflow() ! {
+	f_map := robotics.new_frame_id('map')!
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	gbytes := required_grid_bytes(4, 4)!
+
+	// M1: Strictly negative coordinates below origin whose (w - origin) / resolution underflows
+	//     to -0.0 must be rejected as out-of-bounds (never mapped to cell 0).
+	mut omap := &OccupancyMap{}
+	defer {
+		omap.destroy()
+		unsafe { free(omap) }
+	}
+	unsafe {
+		*omap = new_occupancy_map(OccupancyGridConfig{
+			map_id:             'g-underflow'
+			frame:              f_map
+			unit:               units.unit_meter()
+			width:              4
+			height:             4
+			resolution:         1e200
+			origin_x:           0.0
+			origin_y:           0.0
+			max_memory_bytes:   gbytes
+			max_age:            1 * time.second
+			occupied_threshold: 0.7
+			free_threshold:     0.3
+		}, t0)!
+	}
+	mut v0 := &OccupancyView{}
+	defer {
+		v0.destroy()
+		unsafe { free(v0) }
+	}
+	unsafe {
+		*v0 = omap.snapshot(t0)!
+	}
+	if _, _ := v0.world_to_cell(-1e-200, 0.0) {
+		assert false, 'subnormal negative x below origin_x must fail out_of_bounds'
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+	if _, _ := v0.world_to_cell(0.0, -1e-200) {
+		assert false, 'subnormal negative y below origin_y must fail out_of_bounds'
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+	mut pc_neg := &PointCloud{}
+	defer {
+		pc_neg.destroy()
+		unsafe { free(pc_neg) }
+	}
+	unsafe {
+		*pc_neg = new_point_cloud(PointCloudConfig{
+			frame:            f_map
+			unit:             units.unit_meter()
+			max_points:       4
+			max_memory_bytes: 512
+			max_age:          1 * time.second
+			with_intensities: false
+		}, t0, quality.valid())!
+	}
+	pc_neg.push_point(-1e-200, 0.0, 0.0, 0.0)!
+	pc_neg.push_point(0.0, -1e-200, 0.0, 0.0)!
+	updated := omap.integrate_point_cloud(pc_neg, t0)!
+	assert updated == 0
+	mut v1 := &OccupancyView{}
+	defer {
+		v1.destroy()
+		unsafe { free(v1) }
+	}
+	unsafe {
+		*v1 = omap.snapshot(t0)!
+	}
+	assert v1.cell_at(0, 0)! == .unknown
+
+	// M2: cell_to_world overflowing f64 must fail closed with err_out_of_bounds (never return +Inf).
+	g2 := required_grid_bytes(2, 2)!
+	mut omap_big := &OccupancyMap{}
+	defer {
+		omap_big.destroy()
+		unsafe { free(omap_big) }
+	}
+	unsafe {
+		*omap_big = new_occupancy_map(OccupancyGridConfig{
+			map_id:             'g-big'
+			frame:              f_map
+			unit:               units.unit_meter()
+			width:              2
+			height:             2
+			resolution:         1e308
+			origin_x:           1e308
+			origin_y:           0.0
+			max_memory_bytes:   g2
+			max_age:            1 * time.second
+			occupied_threshold: 0.7
+			free_threshold:     0.3
+		}, t0)!
+	}
+	mut v_big := &OccupancyView{}
+	defer {
+		v_big.destroy()
+		unsafe { free(v_big) }
+	}
+	unsafe {
+		*v_big = omap_big.snapshot(t0)!
+	}
+	if _, _ := v_big.cell_to_world(1, 0) {
+		assert false, 'overflowing cell_to_world must fail closed'
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+
+	// M3: Extreme staleness (> max_i64 ns, provenance.err_overflow) must report stale (false / err_stale_map),
+	//     never err_invalid_input ('in the future relative to now').
+	mut mref := &MapRef{}
+	defer {
+		mref.destroy()
+		unsafe { free(mref) }
+	}
+	unsafe {
+		*mref = omap.map_ref()!
+	}
+	assert_map_ref_not_fresh(mref, t_far)!
+	assert_occ_view_not_fresh(v0, t_far)!
+	assert_point_cloud_not_fresh(pc_neg, t_far)!
+	if mut v_stale := omap.snapshot(t_far) {
+		v_stale.destroy()
+		assert false, 'snapshot with > max_i64 staleness must fail stale'
+	} else {
+		assert errors.code_of(err) == err_stale_map
+		errors.destroy_error(err)
+	}
+}

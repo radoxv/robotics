@@ -494,6 +494,16 @@ struct DecodedFrameRaw {
 }
 
 fn decode_frame_raw(body []u8) !DecodedFrameRaw {
+	return decode_frame_raw_inner(body) or {
+		if errors.code_of(err) == err_corrupt_recording {
+			return err
+		}
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'corrupt or truncated replay frame')
+	}
+}
+
+fn decode_frame_raw_inner(body []u8) !DecodedFrameRaw {
 	if body.len < 64 {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'truncated replay frame')
 	}
@@ -577,9 +587,9 @@ fn decode_frame_raw(body []u8) !DecodedFrameRaw {
 		pdig[i] = dig_view[i]
 	}
 	return DecodedFrameRaw{
-		sensor_id:      sensor_id_bytes.bytestr()
-		frame_name:     frame_name_bytes.bytestr()
-		source_id:      source_id_bytes.bytestr()
+		sensor_id:      if sensor_id_bytes.len > 0 { sensor_id_bytes.bytestr() } else { '' }
+		frame_name:     if frame_name_bytes.len > 0 { frame_name_bytes.bytestr() } else { '' }
+		source_id:      if source_id_bytes.len > 0 { source_id_bytes.bytestr() } else { '' }
 		obs:            obs
 		recv:           recv
 		sequence:       seq
@@ -1593,6 +1603,16 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 	defer {
 		free_decoded_frame_raw(df)
 	}
+	if rec.state.legacy_read_only && !df.obs.is_v1 {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'legacy RPF1 cursor encountered non-RPF1 record')
+	}
+	if df.obs.domain != rec.state.cfg.clock_domain
+		|| df.obs.domain_id != rec.state.cfg.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'replay record clock domain mismatches recording')
+	}
+	if df.sensor_id == '' || df.source_id == '' || df.payload_len > rec.state.cfg.max_payload_bytes {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid sensor_id, source_id, or payload length in replay record')
+	}
 	payload_slice := unsafe { body[df.payload_start..df.payload_start + df.payload_len] }
 	calc_dig := inspect.sha256_bytes(payload_slice)
 	if !fixed32_equal(calc_dig.bytes(), df.payload_digest) {
@@ -1601,6 +1621,28 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'replay payload digest mismatch')
 	}
 	obs_time, recv_time := reconstruct_obs_recv_times(df.obs, df.recv)!
+	if c.has_prev {
+		if rec.state.cfg.order == .recorded_sequence {
+			if df.sequence <= c.prev_seq {
+				return errors.new_literal(err_order_violation, .conflict, 'replay record sequence order violation')
+			}
+		} else if rec.state.cfg.order == .observed_time_monotonic {
+			if rec.state.cfg.clock_domain == .monotonic_manual
+				|| rec.state.cfg.clock_domain == .monotonic_local {
+				if df.obs.mono_ns < c.prev_obs_mono {
+					return errors.new_literal(err_order_violation, .conflict, 'replay record monotonic order violation')
+				}
+			} else {
+				cmp := c.prev_time.compare_in_domain(obs_time) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_clock_domain_mismatch, .conflict, 'replay record timestamp comparison failed')
+				}
+				if cmp > 0 {
+					return errors.new_literal(err_order_violation, .conflict, 'replay record timestamp order violation')
+				}
+			}
+		}
+	}
 	frame_id := spatial.new_frame_id(df.frame_name) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid frame_id in replay record')
@@ -1634,6 +1676,12 @@ pub fn (mut c ReplayCursor) next(ctx &bctx.Context, mut rec Recording) !(robotic
 		unit:              unit
 		max_payload_bytes: rec.state.cfg.max_payload_bytes
 	}, payload_slice) or {
+		code := errors.code_of(err)
+		if code == robotics.err_invalid_input || code == robotics.err_limit_exceeded
+			|| code == robotics.err_clock_domain_mismatch || code == robotics.err_future_timestamp {
+			errors.destroy_error(err)
+			return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid sensor frame fields in replay record')
+		}
 		return err
 	}
 	advance_cursor_vclock(mut c.vclock, df.obs.has_mono, df.obs.mono_ns) or {
@@ -2248,6 +2296,9 @@ fn read_checkpoint_record(mut r codec.Reader, header_dom provenance.ClockDomain,
 	if joff < u64(journal.journal_file_header_bytes) {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'invalid checkpoint journal_offset')
 	}
+	if expected_pos == 0 && joff != u64(journal.journal_file_header_bytes) {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'non-canonical initial checkpoint journal_offset')
+	}
 	if has_prev_chk && joff <= prev_chk_offset {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'non-monotonic checkpoint journal_offset')
 	}
@@ -2297,12 +2348,14 @@ fn read_checkpoint_record(mut r codec.Reader, header_dom provenance.ClockDomain,
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'truncated checkpoint prev_seq')
 	}
 	mut prev_time := provenance.SampleTime{}
+	mut prev_time_mono := u64(0)
 	if has_prev {
 		raw_pt := read_sample_time_raw(mut r, true) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt_recording, .corrupt, 'corrupt checkpoint prev_time')
 		}
 		prev_time = reconstruct_checkpoint_prev_time(raw_pt, header_dom, header_dom_id)!
+		prev_time_mono = raw_pt.mono_ns
 	} else {
 		zero_view := r.read_bytes_view(38) or {
 			errors.destroy_error(err)
@@ -2321,8 +2374,14 @@ fn read_checkpoint_record(mut r codec.Reader, header_dom provenance.ClockDomain,
 	if !has_prev && (prev_seq != 0 || prev_obs_mono != 0) {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'non-zero absent prev fields in checkpoint')
 	}
+	if has_prev && prev_obs_mono != prev_time_mono {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'checkpoint prev_obs_mono mismatches prev_time monotonic_ns')
+	}
 	if has_prev && prev_obs_mono > obs_mono {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'checkpoint prev_obs_mono exceeds frame_obs_mono_ns')
+	}
+	if has_prev_chk && has_prev && prev_obs_mono < prev_chk_mono {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'checkpoint prev_obs_mono precedes previous checkpoint timestamp')
 	}
 	vclock_now := r.read_u64_le() or {
 		errors.destroy_error(err)
@@ -2676,6 +2735,12 @@ fn verify_journal_record_step(mut st RecordingState, record_idx int, journal_off
 	defer {
 		free_decoded_frame_raw(df)
 	}
+	if st.legacy_read_only && !df.obs.is_v1 {
+		return errors.new_literal(err_corrupt_recording, .corrupt, 'legacy RPF1 time index encountered non-RPF1 record')
+	}
+	if df.obs.domain != st.cfg.clock_domain || df.obs.domain_id != st.cfg.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'replay record clock domain mismatches recording')
+	}
 	if df.sensor_id == '' || df.source_id == '' {
 		return errors.new_literal(err_corrupt_recording, .corrupt, 'empty sensor_id or source_id in replay record')
 	}
@@ -2854,6 +2919,7 @@ pub fn (mut rec Recording) build_time_index(ctx &bctx.Context, cfg TimeIndexConf
 		rec.state.cfg.clock_domain_id, rec.state.cfg.order, rec.state.cfg.auth_mode,
 		rec.state.cfg.max_gap, cfg.stride, total, rec.state.digest,
 		rec.state.full_record_digest, clock_cfg, checkpoints.len, prev_tag)!
+	hdr_tag := digest_from_bytes32(hdr_tag_bytes)!
 	ok = true
 	return ReplayTimeIndex{
 		recording_id_val:     rec_id_copy
@@ -2869,7 +2935,7 @@ pub fn (mut rec Recording) build_time_index(ctx &bctx.Context, cfg TimeIndexConf
 		snapshot_len_val:     total
 		recording_digest_val: rec.state.digest
 		snapshot_full_digest: rec.state.full_record_digest
-		header_tag:           digest_from_bytes32(hdr_tag_bytes)!
+		header_tag:           hdr_tag
 		checkpoints:          checkpoints
 		initialized:          true
 	}
@@ -3063,6 +3129,9 @@ pub fn (mut rec Recording) seek_time(ctx &bctx.Context, idx &ReplayTimeIndex, ta
 			mac_buf)!
 		if !step.has_mono {
 			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'frame missing monotonic timestamp during seek')
+		}
+		if cur.has_prev && step.obs_mono < cur.prev_obs_mono {
+			return errors.new_literal(err_order_violation, .conflict, 'non-monotonic timestamp encountered during seek')
 		}
 		if cur.pos_val == chk.pos && step.obs_mono != chk.frame_obs_mono_ns {
 			if rec.state.cfg.auth_mode == .hmac_sha256_authenticated {

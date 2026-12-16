@@ -4,6 +4,16 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
+- **Defensive hardening across `replay`, `safety`, `frames`, `mapping`, `model`, `perception`, `fusion`, `localization`, `world`, `sensors`, `diagnostics`, and root `robotics`:**
+  - `robotics.replay`: translate all `codec` reader errors inside `decode_frame_raw` to `err_corrupt_recording` (no raw `codec` error leakage on truncated/malformed RPF1/RPF2 frames) and avoid heap allocation on empty decoded identifier views under `-gc none`; enforce live clock-domain, legacy RPF1, payload-size, and ordering checks in `ReplayCursor.next()`, `verify_journal_record_step()`, and `seek_time()`; enforce canonical checkpoint-0 `journal_offset` and `prev_obs_mono`/`prev_time` consistency in `decode_time_index`; construct `header_tag` before marking `build_time_index` ownership transferred.
+  - `robotics.safety`: handle `provenance.err_overflow` (> `max_i64` ns staleness) fail-closed in `evaluate_status_with_max_age` (downgrading nominal/reduced-speed to `.unknown_fail_closed` while preserving `.stop_required`/`.fault_latched`/`estop_engaged`); prevent equal-timestamp nominal-quality status from relaxing a non-nominal fail-closed status or extending `max_age`.
+  - `robotics.frames`: add `nil` pointer guard in `TransformTree.update_transform`; handle wide timestamp spans (> `max_i64` ns, including `wall_utc`) with dual-endpoint weights (`w0 = d1/dt`, `w1 = d0/dt`) in `resolve_edge_at` under `.nearest_within_tolerance` and `.interpolate_linear_slerp`; translate overflowing `geometry`/`spatial` transform errors to `frames.err_invalid_input`.
+  - `robotics.mapping`: reject strictly negative coordinates (`wx < origin_x || wy < origin_y`) before division in `OccupancyView.world_to_cell` and `OccupancyMap.integrate_point_cloud` so negative subnormal underflow (`-0.0`) never maps to cell `0`; fail closed with `err_out_of_bounds` when `cell_to_world` overflows `f64`.
+  - `robotics.model`: reject trailing XML elements after `</robot>`, nested `<link>`/`<joint>` inside active `<link>`/`<joint>` (while preserving ROS 2 `<ros2_control>`/`<gazebo>` extension wrappers), and self-closing `<inertial/>` state leakage in `parse_urdf_subset`; enforce finite measurements and affine unit offset matching in `validate_joint_state`.
+  - `robotics.fusion`: use overflow-safe `math.hypot(sqrt(v0), sqrt(v1))` for pair Mahalanobis denominators, anchor `x_ref`/`(rx, ry, rz)` at the minimum-variance active sample for permutation-invariant precision, reject non-finite residual summaries, compute overflow-safe fallback `chi_sq`/scaled `rms` (preserving bit-exact fast-path on ordinary inputs), and fix error-path `unc` cleanup in `fuse_scalar`.
+  - Systemic `provenance.err_overflow` (> `max_i64` ns) staleness handling across `robotics`, `mapping`, `perception`, `world`, `fusion`, `localization`, `sensors`, and `diagnostics`, plus overflow-safe fallback scaled `ate_rmse` in `localization.evaluate_trajectory`.
+  - Add adversarial Timsort comparator & genuine 4-run merge-collapse regression tests in `dataset/dataset_test.v`.
+
 ## 0.4.0
 
 - **`robotics.replay` authenticated sparse time index & verified `seek_time` (`AD-84`):**

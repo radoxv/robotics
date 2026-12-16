@@ -504,13 +504,19 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 			missing_count++
 			continue
 		}
-		age := s.observed_at.age_at(input.now) or {
+		if age := s.observed_at.age_at(input.now) {
+			if i64(age) > i64(cfg.max_age) {
+				stale_count++
+				continue
+			}
+		} else {
+			code := errors.code_of(err)
 			errors.destroy_error(err)
+			if code == provenance.err_overflow {
+				stale_count++
+				continue
+			}
 			return errors.new_literal(err_future_timestamp, .invalid_input, 'sample observed_at age error')
-		}
-		if i64(age) > i64(cfg.max_age) {
-			stale_count++
-			continue
 		}
 		usable := s.quality.is_usable(cfg.usability) or {
 			errors.destroy_error(err)
@@ -577,7 +583,8 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 		if n_cand == 2 {
 			s0 := input.samples[cand_indices[0]]
 			s1 := input.samples[cand_indices[1]]
-			d_pair := math.abs(s0.value - s1.value) / math.sqrt(s0.variance + s1.variance)
+			denom := math.hypot(math.sqrt(s0.variance), math.sqrt(s1.variance))
+			d_pair := math.abs(s0.value - s1.value) / denom
 			mahalanobis_d[0] = d_pair
 			mahalanobis_d[1] = d_pair
 			if !math.is_finite(d_pair) || d_pair > cfg.mahalanobis_threshold {
@@ -661,12 +668,10 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 		if !active[k] {
 			continue
 		}
-		if first_act {
+		if first_act || eff_var[k] < v_min {
 			v_min = eff_var[k]
 			x_ref = input.samples[cand_indices[k]].value
 			first_act = false
-		} else if eff_var[k] < v_min {
-			v_min = eff_var[k]
 		}
 	}
 
@@ -740,6 +745,8 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 
 	mut chi_sq := 0.0
 	mut sq_res_sum := 0.0
+	mut rms_scale := 0.0
+	mut rms_scaled_sq_sum := 0.0
 	mut max_abs := 0.0
 	mut combined_qual := quality.valid()
 	mut oldest_used_time := provenance.SampleTime{}
@@ -747,14 +754,39 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 	for k := 0; k < n_cand; k++ {
 		sk := input.samples[cand_indices[k]]
 		res := sk.value - mu
-		norm_res := math.abs(res) / math.sqrt(sk.variance)
 		abs_res := math.abs(res)
+		norm_res := abs_res / math.sqrt(sk.variance)
+		if !math.is_finite(res) || !math.is_finite(norm_res) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite fusion residual')
+		}
 		if abs_res > max_abs {
 			max_abs = abs_res
 		}
 		if active[k] {
-			chi_sq += (res * res) / eff_var[k]
-			sq_res_sum += res * res
+			r2 := res * res
+			chi_term := if math.is_finite(r2) && r2 > 0.0 {
+				r2 / eff_var[k]
+			} else if abs_res == 0.0 {
+				0.0
+			} else {
+				nr_eff := abs_res / math.sqrt(eff_var[k])
+				nr_eff * nr_eff
+			}
+			chi_sq += chi_term
+			sq_res_sum += r2
+			if abs_res > 0.0 {
+				if abs_res > rms_scale {
+					if rms_scale > 0.0 {
+						ratio := rms_scale / abs_res
+						rms_scaled_sq_sum *= ratio * ratio
+					}
+					rms_scale = abs_res
+					rms_scaled_sq_sum += 1.0
+				} else {
+					ratio := abs_res / rms_scale
+					rms_scaled_sq_sum += ratio * ratio
+				}
+			}
 			if first_used {
 				combined_qual = sk.quality
 				oldest_used_time = sk.observed_at
@@ -776,11 +808,22 @@ pub fn fuse_scalar(cfg FusionConfig, input &FusionInput) !FusionResult {
 			initialized:  true
 		}
 	}
-	rms := math.sqrt(sq_res_sum / f64(used_count))
+	rms := if math.is_finite(sq_res_sum) && (sq_res_sum > 0.0 || rms_scale == 0.0) {
+		math.sqrt(sq_res_sum / f64(used_count))
+	} else {
+		rms_scale * math.sqrt(rms_scaled_sq_sum / f64(used_count))
+	}
+	if !math.is_finite(chi_sq) || !math.is_finite(rms) || !math.is_finite(max_abs) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite fusion residual summary')
+	}
 
 	mut unc := &uncertainty.Uncertainty{}
 	unsafe {
-		*unc = uncertainty.from_std_dev(math.sqrt(post_var))!
+		*unc = uncertainty.from_std_dev(math.sqrt(post_var)) or {
+			errors.destroy_error(err)
+			free(unc)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to construct fusion uncertainty')
+		}
 	}
 	est := observations.new_estimate[f64](mu, *input.fused_source, *input.fused_model,
 		oldest_used_time, cfg.unit, combined_qual, *unc) or {
@@ -853,13 +896,19 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 		if !units_equal_exact(s.pose.unit(), cfg.unit) {
 			return errors.new_literal(err_unit_mismatch, .conflict, 'pose sample unit mismatch')
 		}
-		age := s.observed_at.age_at(now) or {
+		if age := s.observed_at.age_at(now) {
+			if i64(age) > i64(cfg.max_age) {
+				stale_count++
+				continue
+			}
+		} else {
+			code := errors.code_of(err)
 			errors.destroy_error(err)
+			if code == provenance.err_overflow {
+				stale_count++
+				continue
+			}
 			return errors.new_literal(err_future_timestamp, .invalid_input, 'pose sample observed_at age error')
-		}
-		if i64(age) > i64(cfg.max_age) {
-			stale_count++
-			continue
 		}
 		usable := s.quality.is_usable(cfg.usability) or {
 			errors.destroy_error(err)
@@ -911,7 +960,8 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 		p0 := s0.pose.position()
 		p1 := s1.pose.position()
 		dist := math.hypot(math.hypot(p0.x() - p1.x(), p0.y() - p1.y()), p0.z() - p1.z())
-		d_pair := dist / math.sqrt(s0.position_var + s1.position_var)
+		denom := math.hypot(math.sqrt(s0.position_var), math.sqrt(s1.position_var))
+		d_pair := dist / denom
 		mahalanobis_d[0] = d_pair
 		mahalanobis_d[1] = d_pair
 		if !math.is_finite(d_pair) || d_pair > cfg.mahalanobis_threshold {
@@ -1066,6 +1116,10 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 		} else {
 			if eff_pos_var[k] < pv_min {
 				pv_min = eff_pos_var[k]
+				p := sk.pose.position()
+				rx = p.x()
+				ry = p.y()
+				rz = p.z()
 			}
 			if sk.angle_var_rad2 < av_min {
 				av_min = sk.angle_var_rad2
@@ -1199,6 +1253,8 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 
 	mut chi_sq := 0.0
 	mut sq_res_sum := 0.0
+	mut rms_scale := 0.0
+	mut rms_scaled_sq_sum := 0.0
 	mut max_abs := 0.0
 	mut combined_qual := quality.valid()
 	mut oldest_used_time := provenance.SampleTime{}
@@ -1211,12 +1267,37 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 		dz := p.z() - fz
 		dist := math.hypot(math.hypot(dx, dy), dz)
 		norm_res := dist / math.sqrt(sk.position_var)
+		if !math.is_finite(dist) || !math.is_finite(norm_res) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite pose fusion residual')
+		}
 		if dist > max_abs {
 			max_abs = dist
 		}
 		if active[k] {
-			chi_sq += (dist * dist) / eff_pos_var[k]
-			sq_res_sum += dist * dist
+			d2 := dist * dist
+			chi_term := if math.is_finite(d2) && d2 > 0.0 {
+				d2 / eff_pos_var[k]
+			} else if dist == 0.0 {
+				0.0
+			} else {
+				nr_eff := dist / math.sqrt(eff_pos_var[k])
+				nr_eff * nr_eff
+			}
+			chi_sq += chi_term
+			sq_res_sum += d2
+			if dist > 0.0 {
+				if dist > rms_scale {
+					if rms_scale > 0.0 {
+						ratio := rms_scale / dist
+						rms_scaled_sq_sum *= ratio * ratio
+					}
+					rms_scale = dist
+					rms_scaled_sq_sum += 1.0
+				} else {
+					ratio := dist / rms_scale
+					rms_scaled_sq_sum += ratio * ratio
+				}
+			}
 			if first_used {
 				combined_qual = sk.quality
 				oldest_used_time = sk.observed_at
@@ -1238,7 +1319,14 @@ pub fn fuse_poses(cfg FusionConfig, samples []PoseFusionSample, now provenance.S
 			initialized:  true
 		}
 	}
-	rms := math.sqrt(sq_res_sum / f64(used_count))
+	rms := if math.is_finite(sq_res_sum) && (sq_res_sum > 0.0 || rms_scale == 0.0) {
+		math.sqrt(sq_res_sum / f64(used_count))
+	} else {
+		rms_scale * math.sqrt(rms_scaled_sq_sum / f64(used_count))
+	}
+	if !math.is_finite(chi_sq) || !math.is_finite(rms) || !math.is_finite(max_abs) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'non-finite pose fusion residual summary')
+	}
 
 	entries_ok = true
 	return PoseFusionResult{

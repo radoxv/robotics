@@ -388,3 +388,124 @@ fn test_localizer_fuse_update_and_trajectory_eval() ! {
 	assert rpt.ate_rmse() == 0.0
 	assert rpt.within_tolerance_count() == 1
 }
+
+fn assert_pose_est_not_fresh(pe &PoseEstimate, now provenance.SampleTime) ! {
+	f := pe.is_fresh_at(now, 1 * time.second)!
+	assert !f
+}
+
+fn test_hardening_localization_overflow_staleness_and_large_ate() ! {
+	map_f := robotics.new_frame_id('map')!
+	base_f := robotics.new_frame_id('base_link')!
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+
+	mut src := &provenance.Source{}
+	mut mdl := &provenance.ModelRef{}
+	make_loc_test_src_mdl(mut src, mut mdl)!
+	defer {
+		src.destroy()
+		mdl.destroy()
+		unsafe {
+			free(src)
+			free(mdl)
+		}
+	}
+	mut om := &mapping.OccupancyMap{}
+	defer {
+		om.destroy()
+		unsafe { free(om) }
+	}
+	gbytes := mapping.required_grid_bytes(2, 2)!
+	unsafe {
+		*om = mapping.new_occupancy_map(mapping.OccupancyGridConfig{
+			map_id:             'loc-ovf'
+			frame:              map_f
+			unit:               units.unit_meter()
+			width:              2
+			height:             2
+			resolution:         1.0
+			origin_x:           0.0
+			origin_y:           0.0
+			max_memory_bytes:   gbytes
+			max_age:            1 * time.second
+			occupied_threshold: 0.7
+			free_threshold:     0.3
+		}, t0)!
+	}
+	mut mr := &mapping.MapRef{}
+	defer {
+		mr.destroy()
+		unsafe { free(mr) }
+	}
+	unsafe {
+		*mr = om.map_ref()!
+	}
+	p0 := spatial.new_pose(map_f, geometry.new_point3(0.0, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut pe := &PoseEstimate{}
+	defer {
+		pe.destroy()
+		unsafe { free(pe) }
+	}
+	unsafe {
+		*pe = new_pose_estimate(p0, src, mdl, t0, quality.valid(), 0.05, 0.02, 0.95,
+			mr.revision())!
+	}
+	// PoseEstimate.is_fresh_at with age > max_i64 ns must return false (not err_future_timestamp).
+	assert_pose_est_not_fresh(pe, t_far)!
+
+	// Localizer.observe with age > max_i64 ns must return .stale (not err_future_timestamp).
+	mut loc := new_localizer(LocalizationConfig{
+		map_frame:         map_f
+		base_frame:        base_f
+		unit:              units.unit_meter()
+		max_age:           500 * time.millisecond
+		max_position_std:  0.5
+		max_angle_std_rad: 0.2
+		min_confidence:    0.5
+	})!
+	defer {
+		loc.destroy()
+	}
+	loc.update_pose(pe, mr, t0)!
+	mut st_stale := loc.observe(t_far)!
+	defer {
+		st_stale.destroy()
+	}
+	assert st_stale.state() == .stale
+
+	// Localizer.mark_lost + observe with age > max_i64 ns must still return .lost (not err_future_timestamp).
+	loc.mark_lost(t0)!
+	mut st_lost := loc.observe(t_far)!
+	defer {
+		st_lost.destroy()
+	}
+	assert st_lost.state() == .lost
+
+	// evaluate_trajectory with large finite distances (1e200) must compute finite ate_rmse (not +Inf).
+	p_far := spatial.new_pose(map_f, geometry.new_point3(1e200, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut ests := []&PoseEstimate{cap: 1}
+	unsafe { ests.flags.set(.noslices) }
+	defer {
+		unsafe { ests.free() }
+	}
+	ests << pe
+	mut refs := []spatial.Pose{cap: 1}
+	unsafe { refs.flags.set(.noslices) }
+	defer {
+		unsafe { refs.free() }
+	}
+	refs << p_far
+	tol := spatial.Tolerance{
+		position_tol:  1.0
+		angle_tol_rad: 0.1
+	}
+	mut rpt := evaluate_trajectory('traj-big', ests, refs, tol)!
+	defer {
+		rpt.destroy()
+	}
+	assert math.is_finite(rpt.ate_rmse())
+	assert math.abs(rpt.ate_rmse() - 1e200) / 1e200 < 1e-12
+}
