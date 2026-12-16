@@ -429,3 +429,94 @@ fn test_sensor_read_reentrant_callback_and_calibrated_frame_consistency() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn assert_cal_expired(cal &Calibration, now provenance.SampleTime) ! {
+	ok := cal.is_valid_at(now)!
+	assert !ok
+}
+
+fn test_hardening_sensors_overflow_expiry_and_stale_frame() ! {
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+
+	// 1. Calibration.is_valid_at with age > max_i64 ns must return false (not err_clock_domain_mismatch).
+	mut cal := make_test_cal(1, t0, 500 * time.millisecond)!
+	defer {
+		cal.destroy()
+	}
+	assert_cal_expired(&cal, t_far)!
+
+	// 2. Sensor.read with reading observed_at > max_i64 ns before now must return err_stale_frame.
+	mut mc := &clock.ManualClock{}
+	defer {
+		mc.destroy()
+		unsafe { free(mc) }
+	}
+	unsafe {
+		*mc = clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+			1_000_000)!
+	}
+	mut reg := &capabilities.CapabilityRegistry{}
+	defer {
+		reg.destroy()
+		unsafe { free(reg) }
+	}
+	unsafe {
+		*reg = capabilities.new_registry(capabilities.RegistryConfig{
+			max_capabilities:     8
+			max_delegation_depth: 4
+			clock:                observe.manual_clock_ref(mc)!
+		})!
+	}
+	scope := '/robotics/sensors/t1/ovf'
+	tok := reg.issue_root(capabilities.CapabilitySpec{
+		scope:           scope
+		tenant_id:       't1'
+		rights:          right_read | right_write
+		expires_at_unix: 1800000000
+	})!
+	mut cal_far := make_test_cal(2, t_far, 500 * time.millisecond)!
+	defer {
+		cal_far.destroy()
+	}
+	sens_f := robotics.new_frame_id('lidar_front')!
+	mut drv := &ReentrantDriver{
+		observed_at: t0
+	}
+	defer {
+		unsafe { free(drv) }
+	}
+	mut sensor := &Sensor{}
+	defer {
+		sensor.destroy()
+		unsafe { free(sensor) }
+	}
+	unsafe {
+		*sensor = new_sensor(SensorConfig{
+			sensor_id:           'ovf'
+			tenant_id:           't1'
+			modality:            .lidar_2d
+			frame:               sens_f
+			unit:                units.unit_meter()
+			max_payload_bytes:   16
+			max_frame_age:       500 * time.millisecond
+			calibration_policy:  .require_valid_calibration
+			capability_registry: reg
+			scope:               scope
+		}, SensorDriverRef{
+			self:         drv
+			read_into_fn: reentrant_sensor_read
+		}, &cal_far)!
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	if mut cf := sensor.read(mut ctx, tok, t_far) {
+		cf.destroy()
+		assert false, 'overflow-stale reading must fail with err_stale_frame'
+	} else {
+		assert errors.code_of(err) == err_stale_frame
+		errors.destroy_error(err)
+	}
+}

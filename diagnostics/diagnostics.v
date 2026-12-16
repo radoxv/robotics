@@ -907,11 +907,19 @@ pub fn (mut c Collector) collect(now provenance.SampleTime) !HealthReport {
 			eval_state = .unknown
 			unknown_cnt++
 		} else {
-			age := slot.obs_at.age_at(now) or {
+			mut is_stale := false
+			if age := slot.obs_at.age_at(now) {
+				is_stale = i64(age) > i64(st.cfg.max_age)
+			} else {
+				code := errors.code_of(err)
 				errors.destroy_error(err)
-				return errors.new_literal(err_invalid_input, .invalid_input, 'observation timestamp is in the future relative to now')
+				if code == provenance.err_overflow {
+					is_stale = true
+				} else {
+					return errors.new_literal(err_invalid_input, .invalid_input, 'observation timestamp is in the future relative to now')
+				}
 			}
-			if i64(age) > i64(st.cfg.max_age) {
+			if is_stale {
 				eval_state = if slot.base_state == .faulty { .faulty } else { .stale }
 				stale_cnt++
 			} else {

@@ -382,7 +382,11 @@ pub fn (c &Calibration) is_valid_at(now provenance.SampleTime) !bool {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'calibration timestamp is in the future')
 	}
 	age := c.state.cal_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute calibration age')
 	}
 	return i64(age) <= i64(c.state.valid_dur)
@@ -728,7 +732,11 @@ fn read_driver_and_build_frame(mut st SensorState, mut ctx bctx.Context, now pro
 		return errors.new_literal(err_invalid_input, .invalid_input, 'reading observed_at is in the future')
 	}
 	age := meta.observed_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return errors.new_literal(err_stale_frame, .timeout, 'sensor frame exceeds max_frame_age')
+		}
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute reading age')
 	}
 	if i64(age) > i64(max_age) {

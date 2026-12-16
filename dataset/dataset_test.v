@@ -1307,3 +1307,198 @@ fn assert_ad85_scrambled_expected(sum &SplitSummary, idx int) ! {
 	}
 	assert a.split() == expected
 }
+
+fn test_hardening_timsort_extreme_timestamps_mixed_invalid_and_adversarial_runs() ! {
+	// 1. Extreme u64 monotonic boundaries (0, 1, max_i64, max_i64+1, max_u64) with duplicate ties.
+	t_zero := provenance.from_device_clock(7, u64(0))!
+	t_one := provenance.from_device_clock(7, u64(1))!
+	t_mid := provenance.from_device_clock(7, u64(max_i64))!
+	t_mid1 := provenance.from_device_clock(7, u64(max_i64) + u64(1))!
+	t_max := provenance.from_device_clock(7, max_u64)!
+	mut ext_u64 := [
+		GroupBucket{
+			group_id: 'g-b'
+			earliest: t_max
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_max
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_mid1
+			orig_idx: 2
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_mid
+			orig_idx: 3
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_zero
+			orig_idx: 4
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_zero
+			orig_idx: 5
+		},
+		GroupBucket{
+			group_id: 'g-a'
+			earliest: t_one
+			orig_idx: 6
+		},
+		GroupBucket{
+			group_id: 'g-b'
+			earliest: t_max
+			orig_idx: 7
+		},
+	]
+	defer {
+		unsafe { ext_u64.free() }
+	}
+	assert_group_sort_matches_oracle(ext_u64)
+
+	// 2. Extreme wall_utc timestamps (year 0001 to 9999 + 0ns / 999_999_999ns boundaries).
+	w_min0 := provenance.from_wall(clock.new_timestamp(-62135596800, 0, 0, .utc_z, 9,
+		.system_utc)!)!
+	w_min1 := provenance.from_wall(clock.new_timestamp(-62135596800, 999_999_999, 0,
+		.utc_z, 9, .system_utc)!)!
+	w_max0 := provenance.from_wall(clock.new_timestamp(253402300799, 0, 0, .utc_z, 9,
+		.system_utc)!)!
+	w_max1 := provenance.from_wall(clock.new_timestamp(253402300799, 999_999_999, 0,
+		.utc_z, 9, .system_utc)!)!
+	mut ext_wall := [
+		GroupBucket{
+			group_id: 'w-a'
+			earliest: w_max1
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'w-a'
+			earliest: w_min1
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'w-a'
+			earliest: w_max0
+			orig_idx: 2
+		},
+		GroupBucket{
+			group_id: 'w-a'
+			earliest: w_min0
+			orig_idx: 3
+		},
+		GroupBucket{
+			group_id: 'w-a'
+			earliest: w_min1
+			orig_idx: 4
+		},
+	]
+	defer {
+		unsafe { ext_wall.free() }
+	}
+	assert_group_sort_matches_oracle(ext_wall)
+
+	// 3. Fallback comparator strict total-order axioms across invalid SampleTime{}, wall_utc,
+	//    monotonic_local, and multiple external_device domain IDs.
+	t_inv := provenance.SampleTime{}
+	t_dev1 := provenance.from_device_clock(1, 500)!
+	t_dev2 := provenance.from_device_clock(2, 100)!
+	mut dom_mix := [
+		GroupBucket{
+			group_id: 'z'
+			earliest: t_dev2
+			orig_idx: 0
+		},
+		GroupBucket{
+			group_id: 'b'
+			earliest: t_inv
+			orig_idx: 1
+		},
+		GroupBucket{
+			group_id: 'a'
+			earliest: w_min0
+			orig_idx: 2
+		},
+		GroupBucket{
+			group_id: 'a'
+			earliest: t_inv
+			orig_idx: 3
+		},
+		GroupBucket{
+			group_id: 'a'
+			earliest: t_dev1
+			orig_idx: 4
+		},
+		GroupBucket{
+			group_id: 'b'
+			earliest: t_inv
+			orig_idx: 5
+		},
+	]
+	defer {
+		unsafe { dom_mix.free() }
+	}
+	// Verify reflexivity, antisymmetry, and transitivity on all triples.
+	for i := 0; i < dom_mix.len; i++ {
+		assert group_bucket_compare_fallback(dom_mix[i], dom_mix[i]) == 0
+		for j := 0; j < dom_mix.len; j++ {
+			cij := group_bucket_compare_fallback(dom_mix[i], dom_mix[j])
+			cji := group_bucket_compare_fallback(dom_mix[j], dom_mix[i])
+			assert cij == -cji
+			for k := 0; k < dom_mix.len; k++ {
+				cjk := group_bucket_compare_fallback(dom_mix[j], dom_mix[k])
+				cik := group_bucket_compare_fallback(dom_mix[i], dom_mix[k])
+				if cij <= 0 && cjk <= 0 {
+					assert cik <= 0
+				}
+			}
+		}
+	}
+	sort_group_buckets_stable(mut dom_mix)
+	for i := 1; i < dom_mix.len; i++ {
+		c := group_bucket_compare_fallback(dom_mix[i - 1], dom_mix[i])
+		assert c <= 0
+		if c == 0 {
+			assert dom_mix[i - 1].orig_idx < dom_mix[i].orig_idx
+		}
+	}
+
+	// 4. Genuine 4-run Timsort collapse sequence ([120, 80, 25, 20, 30, 16, 16, 40]):
+	//    Each run is strictly monotonic (never interrupted by alternating group_id), so stack
+	//    lengths genuinely trigger the 4-run collapse invariant (A <= B + C) while preserving stability.
+	run_lens := [120, 80, 25, 20, 30, 16, 16, 40]
+	defer {
+		unsafe { run_lens.free() }
+	}
+	mut total := 0
+	for rl in run_lens {
+		total += rl
+	}
+	mut adv := []GroupBucket{cap: total}
+	unsafe { adv.flags.set(.noslices) }
+	defer {
+		unsafe { adv.free() }
+	}
+	mut idx := 0
+	for r_i := 0; r_i < run_lens.len; r_i++ {
+		rl := run_lens[r_i]
+		// Every run begins at ts=1000 (< previous run's tail >= 1070) so each boundary is an exact
+		// run break, while elements inside each run are non-decreasing with ties on both ts and group_id.
+		for k := 0; k < rl; k++ {
+			ts := u64(1000 + (k / 2) * 10)
+			gid := if k == 0 { 'g-a' } else { 'g-m' }
+			adv << GroupBucket{
+				group_id: gid
+				earliest: provenance.from_device_clock(7, ts)!
+				orig_idx: idx
+			}
+			idx++
+		}
+	}
+	assert_group_sort_matches_oracle(adv)
+}

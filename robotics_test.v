@@ -630,3 +630,74 @@ fn test_spatial_transforms_and_check_freshness() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn assert_robotics_overflow_not_fresh(js &JointState, sf &SensorFrame, t_far provenance.SampleTime) ! {
+	jf := js.is_fresh_at(t_far, 1 * time.second)!
+	assert !jf
+	sff := sf.is_fresh_at(t_far, 1 * time.second)!
+	assert !sff
+}
+
+fn test_hardening_freshness_overflow_staleness() ! {
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	frame := new_frame_id('base_link')!
+
+	// check_freshness must classify provenance.err_overflow (> max_i64 ns stale) as err_stale_data.
+	pol := FreshnessPolicy{
+		max_age:   1 * time.second
+		usability: .valid_only
+	}
+	if _ := check_freshness(t0, t_far, pol, quality.valid()) {
+		assert false, 'overflowing age must fail with err_stale_data'
+	} else {
+		assert errors.code_of(err) == err_stale_data
+		errors.destroy_error(err)
+	}
+
+	mut specs := []JointSampleSpec{cap: 1}
+	unsafe { specs.flags.set(.noslices) }
+	defer {
+		unsafe { specs.free() }
+	}
+	specs << JointSampleSpec{
+		name:    'j0'
+		kind:    .fixed
+		quality: quality.valid()
+	}
+	mut js := &JointState{}
+	defer {
+		js.destroy()
+		unsafe { free(js) }
+	}
+	unsafe {
+		*js = new_joint_state(JointStateConfig{
+			robot_id:    'bot'
+			frame:       frame
+			observed_at: t0
+			quality:     quality.valid()
+			revision:    1
+			max_joints:  2
+		}, specs)!
+	}
+	mut sf := &SensorFrame{}
+	defer {
+		sf.destroy()
+		unsafe { free(sf) }
+	}
+	unsafe {
+		*sf = new_sensor_frame(SensorFrameSpec{
+			sensor_id:         's0'
+			frame:             frame
+			source_id:         'dev.s0'
+			observed_at:       t0
+			received_at:       t0
+			sequence:          1
+			quality:           quality.valid()
+			unit:              units.unit_byte()
+			max_payload_bytes: 16
+		}, []u8{})!
+	}
+	// JointState.is_fresh_at and SensorFrame.is_fresh_at must return false (not error) on overflow age.
+	assert_robotics_overflow_not_fresh(js, sf, t_far)!
+}

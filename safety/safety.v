@@ -222,13 +222,20 @@ fn evaluate_status_with_max_age(st &SafetyStatus, now provenance.SampleTime, eff
 	if !st.state.obs_at.same_domain(now) {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch in safety evaluation')
 	}
-	age := st.state.obs_at.age_at(now) or {
+	mut is_stale := false
+	if age := st.state.obs_at.age_at(now) {
+		is_stale = i64(age) > i64(effective_max_age)
+	} else {
 		code := errors.code_of(err)
 		errors.destroy_error(err)
 		if code == provenance.err_clock_domain_mismatch {
 			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch in safety evaluation')
 		}
-		return errors.new_literal(err_invalid_input, .invalid_input, 'safety status timestamp exceeds now')
+		if code == provenance.err_overflow {
+			is_stale = true
+		} else {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'safety status timestamp exceeds now')
+		}
 	}
 	if st.state.state_val == .stop_required || st.state.state_val == .fault_latched
 		|| st.state.estop_val {
@@ -236,8 +243,8 @@ fn evaluate_status_with_max_age(st &SafetyStatus, now provenance.SampleTime, eff
 		out.state.max_age_val = effective_max_age
 		return out
 	}
-	if i64(age) > i64(effective_max_age) || !st.state.qual_val.is_nominal() {
-		q := if i64(age) > i64(effective_max_age) {
+	if is_stale || !st.state.qual_val.is_nominal() {
+		q := if is_stale {
 			quality.stale(.expired) or {
 				errors.destroy_error(err)
 				st.state.qual_val
@@ -570,7 +577,7 @@ fn state_restrictiveness(st &SafetyStatus) int {
 	if st.state.estop_val || st.state.state_val == .stop_required {
 		return 4
 	}
-	if st.state.state_val == .unknown_fail_closed {
+	if st.state.state_val == .unknown_fail_closed || !st.state.qual_val.is_nominal() {
 		return 3
 	}
 	if st.state.state_val == .reduced_speed_advised {
@@ -612,8 +619,16 @@ pub fn (mut o SafetyObserver) ingest_supervisor_status(tok capabilities.Capabili
 		if cmp < 0 {
 			return errors.new_literal(err_non_monotonic_time, .conflict, 'non-monotonic supervisor status timestamp')
 		}
-		if cmp == 0 && state_restrictiveness(st) < state_restrictiveness(&o.state.latest) {
-			return errors.new_literal(err_non_monotonic_time, .conflict, 'equal-timestamp supervisor status cannot relax restrictive state')
+		if cmp == 0 {
+			new_rank := state_restrictiveness(st)
+			cur_rank := state_restrictiveness(&o.state.latest)
+			if new_rank < cur_rank {
+				return errors.new_literal(err_non_monotonic_time, .conflict, 'equal-timestamp supervisor status cannot relax restrictive state')
+			}
+			if new_rank == cur_rank
+				&& i64(st.state.max_age_val) > i64(o.state.latest.state.max_age_val) {
+				return errors.new_literal(err_non_monotonic_time, .conflict, 'equal-timestamp supervisor status cannot extend max_age')
+			}
 		}
 	}
 	cloned := st.clone()

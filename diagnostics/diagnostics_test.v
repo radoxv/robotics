@@ -425,3 +425,47 @@ fn test_diagnostics_timestamp_order_and_equal_timestamp_conservative() ! {
 	assert sh_arm.state() == .faulty
 	assert sh_base.state() == .faulty
 }
+
+fn test_hardening_diagnostics_overflow_staleness() ! {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut col := new_collector(DiagnosticsConfig{
+		robot_id:         'bot-ovf'
+		max_subsystems:   4
+		max_diagnostics:  4
+		max_detail_bytes: 128
+		max_age:          500 * time.millisecond
+		overflow:         .reject_new
+		redactor:         red.ref()!
+	})!
+	defer {
+		col.destroy()
+	}
+	col.register_subsystem('lidar')!
+	col.register_subsystem('motor')!
+
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	col.record_subsystem_health('lidar', .healthy, t0, quality.valid())!
+	col.record_subsystem_health('motor', .faulty, t0, quality.bad(.sensor_fault)!)!
+
+	// Collect at age > max_i64 ns: lidar must become .stale and motor must preserve .faulty (not error!).
+	mut rep := col.collect(t_far)!
+	defer {
+		rep.destroy()
+	}
+	assert rep.stale_subsystems() == 2
+	assert rep.overall_state() == .faulty
+	mut sh_lidar := rep.subsystem_at(0)!
+	defer {
+		sh_lidar.destroy()
+	}
+	mut sh_motor := rep.subsystem_at(1)!
+	defer {
+		sh_motor.destroy()
+	}
+	assert sh_lidar.state() == .stale
+	assert sh_motor.state() == .faulty
+}

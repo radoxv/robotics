@@ -767,3 +767,54 @@ fn test_hierarchy_composition_and_digest_completeness() ! {
 	assert s1_box[0].revision().value() == s2_box[0].revision().value()
 	assert !s1_box[0].digest().equal(s2_box[0].digest())
 }
+
+fn assert_world_snap_not_fresh(ws &WorldSnapshot, now provenance.SampleTime) ! {
+	f := ws.is_fresh_at(now, 1 * time.second)!
+	assert !f
+}
+
+fn test_hardening_world_overflow_staleness() ! {
+	f_root := robotics.new_frame_id('world')!
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	mut wm_box := [
+		new_world_model(WorldConfig{
+			world_id:            'w-ovf'
+			root_frame:          f_root
+			convention:          .rep103_enu
+			max_facts:           4
+			max_estimates:       4
+			max_missing:         4
+			max_observation_age: 1 * time.second
+			clock_domain:        .external_device
+			clock_domain_id:     7
+		})!,
+	]
+	defer {
+		wm_box[0].destroy()
+		unsafe { wm_box.free() }
+	}
+	// record_observed_fact with age > max_i64 ns must fail with err_stale_observation (not err_invalid_input).
+	if _ := wm_box[0].record_observed_fact(WorldFactSpec{
+		entity:      EntityRefSpec{
+			entity_id:         'f-ovf'
+			frame:             f_root
+			origin:            .sensor_observed_fact
+			provenance_source: 'lidar'
+		}
+		observed_at: t0
+		quality:     quality.valid()
+	}, t_far) {
+		assert false, 'overflow-stale fact must fail with err_stale_observation'
+	} else {
+		assert errors.code_of(err) == err_stale_observation
+		errors.destroy_error(err)
+	}
+	// WorldSnapshot.is_fresh_at with age > max_i64 ns must return false (not error).
+	mut ws_box := [wm_box[0].snapshot(t0)!]
+	defer {
+		ws_box[0].destroy()
+		unsafe { ws_box.free() }
+	}
+	assert_world_snap_not_fresh(unsafe { &ws_box[0] }, t_far)!
+}

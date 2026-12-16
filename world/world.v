@@ -709,6 +709,9 @@ pub fn (ws &WorldSnapshot) is_fresh_at(now provenance.SampleTime, max_age time.D
 		if code == provenance.err_clock_domain_mismatch {
 			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch in snapshot freshness check')
 		}
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'snapshot timestamp exceeds now')
 	}
 	return i64(age) <= i64(max_age)
@@ -804,7 +807,11 @@ fn check_observation_freshness(cfg WorldConfig, obs_at provenance.SampleTime, no
 	check_world_clock_domain(cfg, obs_at)!
 	check_world_clock_domain(cfg, now)!
 	age := obs_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return errors.new_literal(err_stale_observation, .timeout, 'observation age exceeds max_observation_age')
+		}
 		return errors.new_literal(err_invalid_input, .invalid_input, 'observation timestamp exceeds now')
 	}
 	if i64(age) > i64(cfg.max_observation_age) {

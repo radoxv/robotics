@@ -771,7 +771,11 @@ pub fn (a &Analyzer) analyze(mut ctx bctx.Context, frame &sensors.CalibratedFram
 		return errors.new_literal(err_invalid_input, .invalid_input, 'frame observed_at is in the future')
 	}
 	age := obs_at.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return errors.new_literal(err_stale_frame, .timeout, 'input frame exceeds max_frame_age')
+		}
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'failed to compute frame age')
 	}
 	if i64(age) > i64(a.policy.max_frame_age) {

@@ -259,7 +259,11 @@ pub fn (pe &PoseEstimate) is_fresh_at(now provenance.SampleTime, max_age time.Du
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'pose estimate clock domain mismatch')
 	}
 	age := st.age_at(now) or {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
+		if code == provenance.err_overflow {
+			return false
+		}
 		return errors.new_literal(err_future_timestamp, .invalid_input, 'pose estimate timestamp lies in the future')
 	}
 	return i64(age) <= i64(max_age)
@@ -699,9 +703,17 @@ pub fn (mut l Localizer) observe(now provenance.SampleTime) !LocalizationStatus 
 		if !l.state.lost_at.same_domain(now) {
 			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observe clock domain mismatch')
 		}
-		age := l.state.lost_at.age_at(now) or {
+		mut age := time.Duration(0)
+		if a := l.state.lost_at.age_at(now) {
+			age = a
+		} else {
+			code := errors.code_of(err)
 			errors.destroy_error(err)
-			return errors.new_literal(err_future_timestamp, .invalid_input, 'lost timestamp lies in the future')
+			if code == provenance.err_overflow {
+				age = time.Duration(max_i64)
+			} else {
+				return errors.new_literal(err_future_timestamp, .invalid_input, 'lost timestamp lies in the future')
+			}
 		}
 		q := quality.unknown(.no_data) or {
 			errors.destroy_error(err)
@@ -740,9 +752,19 @@ pub fn (mut l Localizer) observe(now provenance.SampleTime) !LocalizationStatus 
 	if !est_t.same_domain(now) {
 		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observe clock domain mismatch')
 	}
-	age := est_t.age_at(now) or {
+	mut age := time.Duration(0)
+	mut age_overflowed := false
+	if a := est_t.age_at(now) {
+		age = a
+	} else {
+		code := errors.code_of(err)
 		errors.destroy_error(err)
-		return errors.new_literal(err_future_timestamp, .invalid_input, 'latest pose timestamp lies in the future')
+		if code == provenance.err_overflow {
+			age = time.Duration(max_i64)
+			age_overflowed = true
+		} else {
+			return errors.new_literal(err_future_timestamp, .invalid_input, 'latest pose timestamp lies in the future')
+		}
 	}
 	if !l.state.latest.has_pose() {
 		return LocalizationStatus{
@@ -761,7 +783,7 @@ pub fn (mut l Localizer) observe(now provenance.SampleTime) !LocalizationStatus 
 	pos_std := l.state.latest.position_std()
 	ang_std := l.state.latest.angle_std_rad()
 	qual := l.state.latest.quality()
-	if i64(age) > i64(l.state.cfg.max_age) {
+	if age_overflowed || i64(age) > i64(l.state.cfg.max_age) {
 		stale_q := qual.mark_stale(.expired) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to mark pose quality stale')
@@ -867,6 +889,8 @@ pub fn evaluate_trajectory(dataset_id string, estimates []&PoseEstimate, referen
 	mut matched_cnt := 0
 	mut missing_cnt := 0
 	mut sum_sq_dist := 0.0
+	mut ate_scale := 0.0
+	mut ate_scaled_sq_sum := 0.0
 	mut ate_max := 0.0
 	mut ang_max := 0.0
 	mut within_tol_cnt := 0
@@ -903,6 +927,19 @@ pub fn evaluate_trajectory(dataset_id string, estimates []&PoseEstimate, referen
 		}
 		matched_cnt++
 		sum_sq_dist += dist * dist
+		if dist > 0.0 {
+			if dist > ate_scale {
+				if ate_scale > 0.0 {
+					ratio := ate_scale / dist
+					ate_scaled_sq_sum *= ratio * ratio
+				}
+				ate_scale = dist
+				ate_scaled_sq_sum += 1.0
+			} else {
+				ratio := dist / ate_scale
+				ate_scaled_sq_sum += ratio * ratio
+			}
+		}
 		if dist > ate_max {
 			ate_max = dist
 		}
@@ -917,7 +954,13 @@ pub fn evaluate_trajectory(dataset_id string, estimates []&PoseEstimate, referen
 			within_tol_cnt++
 		}
 	}
-	ate_rmse := if matched_cnt > 0 { math.sqrt(sum_sq_dist / f64(matched_cnt)) } else { 0.0 }
+	ate_rmse := if matched_cnt == 0 {
+		0.0
+	} else if math.is_finite(sum_sq_dist) && (sum_sq_dist > 0.0 || ate_scale == 0.0) {
+		math.sqrt(sum_sq_dist / f64(matched_cnt))
+	} else {
+		ate_scale * math.sqrt(ate_scaled_sq_sum / f64(matched_cnt))
+	}
 	ang_mean := if matched_cnt > 0 {
 		ang_moments.mean() or {
 			errors.destroy_error(err)

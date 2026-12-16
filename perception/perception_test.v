@@ -8,6 +8,7 @@ import geometry
 import geometry.spatial
 import inspect
 import kernels.units
+import math
 import observations.provenance
 import observations.quality
 import robotics
@@ -523,6 +524,80 @@ fn test_analyzer_rejects_stale_clock_digest_quality_and_cancel() ! {
 		assert false, 'expected err_canceled'
 	} else {
 		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+}
+
+fn test_hardening_overflow_stale_frame_and_nan_bounds() ! {
+	// P1: Same-domain frame with age > max_i64 ns (provenance.err_overflow) must fail with
+	//     err_stale_frame (220505), NOT err_clock_domain_mismatch (220506).
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	mut cf := make_calibrated_test_frame(t0, quality.valid())!
+	defer {
+		cf.destroy()
+	}
+	mut prov_st := MockPerceptionProvider{
+		det_count: 1
+		det_conf:  0.9
+	}
+	pol := default_test_policy()
+	mut az := new_analyzer(pol, PerceptionProviderRef{
+		self:       &prov_st
+		analyze_fn: mock_perception_analyze
+	})!
+	defer {
+		az.destroy()
+	}
+	mut b_ctx := bctx.background()
+	if mut rep := az.analyze(mut b_ctx, &cf, t_far) {
+		rep.destroy()
+		assert false, 'overflowing stale frame must fail with err_stale_frame'
+	} else {
+		assert errors.code_of(err) == err_stale_frame
+		errors.destroy_error(err)
+	}
+
+	// Non-finite (NaN / +Inf / -Inf) numerical boundaries fail closed.
+	nan_v := math.nan()
+	inf_v := math.inf(1)
+	cam_f := robotics.new_frame_id('cam_front')!
+	b3 := geometry.new_bounds3(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, units.unit_meter())!
+	if _ := (PerceptionPolicy{
+		...pol
+		min_confidence: nan_v
+	}).validate() {
+		assert false, 'NaN min_confidence must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut d := new_detection(DetectionSpec{
+		detection_id:     'd-nan'
+		label:            'box'
+		confidence:       nan_v
+		bounds:           b3
+		frame:            cam_f
+		source_sensor_id: 'cam'
+		quality:          quality.valid()
+	}) {
+		d.destroy()
+		assert false, 'NaN confidence must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := (PerceptionOutputSpec{
+		model_name:        'm'
+		model_version:     '1.0'
+		modality:          .image
+		quality:           quality.valid()
+		drift:             .nominal
+		uncertainty_score: inf_v
+	}).validate() {
+		assert false, 'Inf uncertainty_score must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
 		errors.destroy_error(err)
 	}
 }

@@ -652,3 +652,352 @@ fn test_fuse_poses_outlier_and_oldest_timestamp() ! {
 	e2.destroy()
 	unsafe { free(e2) }
 }
+
+fn test_hardening_fusion_overflow_staleness_and_large_residuals() ! {
+	t0 := provenance.from_device_clock(7, u64(100))!
+	t_far := provenance.from_device_clock(7, u64(max_i64) + u64(1000))!
+	f := robotics.new_frame_id('base_link')!
+
+	mut src := &provenance.Source{}
+	defer {
+		src.destroy()
+		unsafe { free(src) }
+	}
+	unsafe {
+		*src = provenance.new_source('fusion.hard')!
+	}
+	mut mdl := &provenance.ModelRef{}
+	defer {
+		mdl.destroy()
+		unsafe { free(mdl) }
+	}
+	unsafe {
+		*mdl = provenance.new_model('fusion.m', '1.0', .weighted_fusion)!
+	}
+
+	// 1. Sample with age > max_i64 ns must be counted as stale (not fail with err_future_timestamp).
+	mut s_mix := []FusionSample{cap: 2}
+	unsafe { s_mix.flags.set(.noslices) }
+	defer {
+		unsafe { s_mix.free() }
+	}
+	s_mix << FusionSample{
+		source_id:   'very_stale'
+		frame:       f
+		observed_at: t0
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       10.0
+		variance:    1.0
+	}
+	s_mix << FusionSample{
+		source_id:   'fresh'
+		frame:       f
+		observed_at: t_far
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       20.0
+		variance:    1.0
+	}
+	mut fi := &FusionInput{
+		samples:      s_mix
+		now:          t_far
+		fused_source: src
+		fused_model:  mdl
+	}
+	defer {
+		unsafe { free(fi) }
+	}
+	cfg := make_test_cfg(.independent_inverse_variance, .reject_mahalanobis)!
+	mut r_stale := &FusionResult{}
+	defer {
+		r_stale.destroy()
+		unsafe { free(r_stale) }
+	}
+	unsafe {
+		*r_stale = fuse_scalar(cfg, fi)!
+	}
+	assert r_stale.residuals_ref().stale_inputs() == 1
+	assert r_stale.residuals_ref().used_inputs() == 1
+
+	// Same for fuse_poses: sample with age > max_i64 ns must be skipped as stale.
+	p_ok := spatial.new_pose(f, geometry.new_point3(1.0, 2.0, 3.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut ps_mix := []PoseFusionSample{cap: 2}
+	unsafe { ps_mix.flags.set(.noslices) }
+	defer {
+		unsafe { ps_mix.free() }
+	}
+	ps_mix << PoseFusionSample{
+		source_id:      'stale_pose'
+		pose:           p_ok
+		observed_at:    t0
+		quality:        quality.valid()
+		position_var:   1.0
+		angle_var_rad2: 1.0
+	}
+	ps_mix << PoseFusionSample{
+		source_id:      'fresh_pose'
+		pose:           p_ok
+		observed_at:    t_far
+		quality:        quality.valid()
+		position_var:   1.0
+		angle_var_rad2: 1.0
+	}
+	mut pr_stale := &PoseFusionResult{}
+	defer {
+		pr_stale.destroy()
+		unsafe { free(pr_stale) }
+	}
+	unsafe {
+		*pr_stale = fuse_poses(cfg, ps_mix, t_far)!
+	}
+	assert pr_stale.residuals_ref().stale_inputs() == 1
+	assert pr_stale.residuals_ref().used_inputs() == 1
+
+	// 2. Pair Mahalanobis denominator with large variances (1e308 + 1e308) must NOT overflow to +Inf:
+	//    extreme outliers (±1e200, var=1e308, true d_pair ~ 1.41e46) must be rejected under threshold 3.0.
+	mut s_out := []FusionSample{cap: 2}
+	unsafe { s_out.flags.set(.noslices) }
+	defer {
+		unsafe { s_out.free() }
+	}
+	s_out << FusionSample{
+		source_id:   'out_a'
+		frame:       f
+		observed_at: t0
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       -1e200
+		variance:    1e308
+	}
+	s_out << FusionSample{
+		source_id:   'out_b'
+		frame:       f
+		observed_at: t0
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       1e200
+		variance:    1e308
+	}
+	mut fi_out := &FusionInput{
+		samples:      s_out
+		now:          t0
+		fused_source: src
+		fused_model:  mdl
+	}
+	defer {
+		unsafe { free(fi_out) }
+	}
+	if mut bad_o := fuse_scalar(cfg, fi_out) {
+		bad_o.destroy()
+		assert false, 'extreme variance pair outlier must be rejected under threshold 3.0'
+	} else {
+		assert errors.code_of(err) == err_insufficient_inputs
+		errors.destroy_error(err)
+	}
+
+	// 3. Large finite residuals (±1e155 with variance 1e308, true d_pair ~ 14.14 < threshold 20.0)
+	//    must NOT overflow chi_sq (~200.0) or rms (~1e155) to +Inf in BOTH fuse_scalar and fuse_poses.
+	cfg_wide := FusionConfig{
+		...cfg
+		mahalanobis_threshold: 20.0
+	}
+	mut s_big := []FusionSample{cap: 2}
+	unsafe { s_big.flags.set(.noslices) }
+	defer {
+		unsafe { s_big.free() }
+	}
+	s_big << FusionSample{
+		source_id:   'big_a'
+		frame:       f
+		observed_at: t0
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       -1e155
+		variance:    1e308
+	}
+	s_big << FusionSample{
+		source_id:   'big_b'
+		frame:       f
+		observed_at: t0
+		unit:        units.unit_meter()
+		quality:     quality.valid()
+		has_value:   true
+		value:       1e155
+		variance:    1e308
+	}
+	mut fi_big := &FusionInput{
+		samples:      s_big
+		now:          t0
+		fused_source: src
+		fused_model:  mdl
+	}
+	defer {
+		unsafe { free(fi_big) }
+	}
+	mut r_big := &FusionResult{}
+	defer {
+		r_big.destroy()
+		unsafe { free(r_big) }
+	}
+	unsafe {
+		*r_big = fuse_scalar(cfg_wide, fi_big)!
+	}
+	assert math.is_finite(r_big.residuals_ref().chi_squared())
+	assert math.abs(r_big.residuals_ref().chi_squared() - 200.0) < 1e-9
+	assert math.is_finite(r_big.residuals_ref().rms_residual())
+	assert math.abs(r_big.residuals_ref().rms_residual() - 1e155) / 1e155 < 1e-12
+
+	p_neg := spatial.new_pose(f, geometry.new_point3(-1e155, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	p_pos := spatial.new_pose(f, geometry.new_point3(1e155, 0.0, 0.0, units.unit_meter())!,
+		spatial.quaternion_identity())!
+	mut ps_big := []PoseFusionSample{cap: 2}
+	unsafe { ps_big.flags.set(.noslices) }
+	defer {
+		unsafe { ps_big.free() }
+	}
+	ps_big << PoseFusionSample{
+		source_id:      'pb_a'
+		pose:           p_neg
+		observed_at:    t0
+		quality:        quality.valid()
+		position_var:   1e308
+		angle_var_rad2: 1.0
+	}
+	ps_big << PoseFusionSample{
+		source_id:      'pb_b'
+		pose:           p_pos
+		observed_at:    t0
+		quality:        quality.valid()
+		position_var:   1e308
+		angle_var_rad2: 1.0
+	}
+	mut pr_big := &PoseFusionResult{}
+	defer {
+		pr_big.destroy()
+		unsafe { free(pr_big) }
+	}
+	unsafe {
+		*pr_big = fuse_poses(cfg_wide, ps_big, t0)!
+	}
+	assert math.is_finite(pr_big.residuals_ref().chi_squared())
+	assert math.abs(pr_big.residuals_ref().chi_squared() - 200.0) < 1e-9
+	assert math.is_finite(pr_big.residuals_ref().rms_residual())
+	assert math.abs(pr_big.residuals_ref().rms_residual() - 1e155) / 1e155 < 1e-12
+
+	// 4. Minimum-variance reference selection: [(1e150, 1e308), (1.0, 5e-324)] must yield mu == 1.0
+	//    and finite chi_sq in BOTH input permutations for BOTH fuse_scalar and fuse_poses.
+	min_subnormal := 5e-324
+	for rev := 0; rev < 2; rev++ {
+		s_hi := FusionSample{
+			source_id:   'hi'
+			frame:       f
+			observed_at: t0
+			unit:        units.unit_meter()
+			quality:     quality.valid()
+			has_value:   true
+			value:       1e150
+			variance:    1e308
+		}
+		s_lo := FusionSample{
+			source_id:   'lo'
+			frame:       f
+			observed_at: t0
+			unit:        units.unit_meter()
+			quality:     quality.valid()
+			has_value:   true
+			value:       1.0
+			variance:    min_subnormal
+		}
+		mut sp := []FusionSample{cap: 2}
+		unsafe { sp.flags.set(.noslices) }
+		if rev == 0 {
+			sp << s_hi
+			sp << s_lo
+		} else {
+			sp << s_lo
+			sp << s_hi
+		}
+		mut fip := &FusionInput{
+			samples:      sp
+			now:          t0
+			fused_source: src
+			fused_model:  mdl
+		}
+		mut rp := &FusionResult{}
+		unsafe {
+			*rp = fuse_scalar(cfg, fip) or {
+				sp.free()
+				free(fip)
+				free(rp)
+				return err
+			}
+		}
+		mut ep := &observations.Estimate[f64]{}
+		unsafe {
+			*ep = rp.estimate_clone()
+		}
+		assert (ep.value() or { -1.0 }) == 1.0
+		assert math.is_finite(rp.residuals_ref().chi_squared())
+		ep.destroy()
+		rp.destroy()
+		unsafe {
+			free(ep)
+			free(rp)
+			free(fip)
+			sp.free()
+		}
+
+		ph := spatial.new_pose(f, geometry.new_point3(1e150, 0.0, 0.0, units.unit_meter())!,
+			spatial.quaternion_identity())!
+		pl := spatial.new_pose(f, geometry.new_point3(1.0, 0.0, 0.0, units.unit_meter())!,
+			spatial.quaternion_identity())!
+		ps_hi := PoseFusionSample{
+			source_id:      'phi'
+			pose:           ph
+			observed_at:    t0
+			quality:        quality.valid()
+			position_var:   1e308
+			angle_var_rad2: 1.0
+		}
+		ps_lo := PoseFusionSample{
+			source_id:      'plo'
+			pose:           pl
+			observed_at:    t0
+			quality:        quality.valid()
+			position_var:   min_subnormal
+			angle_var_rad2: 1.0
+		}
+		mut psp := []PoseFusionSample{cap: 2}
+		unsafe { psp.flags.set(.noslices) }
+		if rev == 0 {
+			psp << ps_hi
+			psp << ps_lo
+		} else {
+			psp << ps_lo
+			psp << ps_hi
+		}
+		mut prp := &PoseFusionResult{}
+		unsafe {
+			*prp = fuse_poses(cfg, psp, t0) or {
+				psp.free()
+				free(prp)
+				return err
+			}
+		}
+		assert prp.pose().position().x() == 1.0
+		assert math.is_finite(prp.residuals_ref().chi_squared())
+		prp.destroy()
+		unsafe {
+			free(prp)
+			psp.free()
+		}
+	}
+}
