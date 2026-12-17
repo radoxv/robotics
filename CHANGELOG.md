@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/robotics` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.4.1
 - **Defensive hardening across `replay`, `safety`, `frames`, `mapping`, `model`, `perception`, `fusion`, `localization`, `world`, `sensors`, `diagnostics`, and root `robotics`:**
   - `robotics.replay`: translate all `codec` reader errors inside `decode_frame_raw` to `err_corrupt_recording` (no raw `codec` error leakage on truncated/malformed RPF1/RPF2 frames) and avoid heap allocation on empty decoded identifier views under `-gc none`; enforce live clock-domain, legacy RPF1, payload-size, and ordering checks in `ReplayCursor.next()`, `verify_journal_record_step()`, and `seek_time()`; enforce canonical checkpoint-0 `journal_offset` and `prev_obs_mono`/`prev_time` consistency in `decode_time_index`; construct `header_tag` before marking `build_time_index` ownership transferred.
