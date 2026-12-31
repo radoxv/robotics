@@ -4,6 +4,8 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 65% line coverage in each executable library source file.
+
 ## 0.4.2
 
 - Adopt vlint 0.5.4 and DRIFT 0.19.0, and write point-cloud transforms, voxel centroids, and replay indexes directly into caller storage.
