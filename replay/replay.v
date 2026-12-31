@@ -2208,12 +2208,16 @@ pub fn (idx &ReplayTimeIndex) encode_into(mut dst []u8) !int {
 	if dst.len < need {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for replay time index')
 	}
-	mut tmp := []u8{len: need, cap: need}
-	unsafe { tmp.flags.set(.noslices) }
-	defer {
-		unsafe { tmp.free() }
+	// All fields have fixed-width encodings except recording_id. Validate the
+	// wire-width conversions before the first write; encoded_size covers capacity.
+	_ = checked_int_to_u32(idx.recording_id_val.len)!
+	_ = checked_int_to_u32(idx.stride_val)!
+	_ = checked_int_to_u32(idx.snapshot_len_val)!
+	checkpoint_count := checked_int_to_u32(idx.checkpoints.len)!
+	for chk in idx.checkpoints {
+		_ = checked_int_to_u32(chk.pos)!
 	}
-	mut w := codec.new_writer_into(mut tmp, .little, replay_codec_limits(need + 64)) or {
+	mut w := codec.new_writer_into(mut dst, .little, replay_codec_limits(need)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_io_failed, .unavailable, 'failed to initialize time index encoder')
 	}
@@ -2223,7 +2227,7 @@ pub fn (idx &ReplayTimeIndex) encode_into(mut dst []u8) !int {
 	write_time_index_binding(mut w, idx.recording_id_val, idx.schema_ver, idx.clock_domain,
 		idx.clock_domain_id, idx.order, idx.auth_mode, idx.max_gap, idx.stride_val,
 		idx.snapshot_len_val, idx.recording_digest_val, idx.snapshot_full_digest, idx.vclock_cfg)!
-	w.write_u32_le(checked_int_to_u32(idx.checkpoints.len)!)!
+	w.write_u32_le(checkpoint_count)!
 	write_fixed32(mut w, idx.header_tag.bytes())!
 	for i := 0; i < idx.checkpoints.len; i++ {
 		write_checkpoint_body(mut w, idx.checkpoints[i])!
@@ -2232,9 +2236,6 @@ pub fn (idx &ReplayTimeIndex) encode_into(mut dst []u8) !int {
 	written := w.written_len()
 	if written != need {
 		return errors.new_literal(err_io_failed, .unavailable, 'encoded time index length mismatch')
-	}
-	for i := 0; i < written; i++ {
-		dst[i] = tmp[i]
 	}
 	return written
 }

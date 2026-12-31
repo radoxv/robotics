@@ -880,54 +880,105 @@ fn reduce_pair_intensity(a f32, b f32) f32 {
 	return canonical_f32(f32(mean))
 }
 
-fn emit_centroids(src &PointCloud, ws &VoxelWorkspace, mut cell_pts []CellPoint, mut out_xs []f64, mut out_ys []f64, mut out_zs []f64, mut out_ints []f32) {
+fn cloud_point(src &PointCloud, i int) CellPoint {
+	return CellPoint{
+		x:         src.xs[i]
+		y:         src.ys[i]
+		z:         src.zs[i]
+		intensity: if src.has_int { src.intensities[i] } else { f32(0.0) }
+	}
+}
+
+fn canonical_cloud_point(src &PointCloud, i int) CellPoint {
+	point := cloud_point(src, i)
+	return CellPoint{
+		x:         canonical_f64(point.x)
+		y:         canonical_f64(point.y)
+		z:         canonical_f64(point.z)
+		intensity: canonical_f32(point.intensity)
+	}
+}
+
+fn voxel_centroid(src &PointCloud, ws &VoxelWorkspace, k int, mut cell_pts []CellPoint) CellPoint {
 	has_int := src.has_int
-	v_count := ws.v_count
-	for k := 0; k < v_count; k++ {
-		b := ws.voxels[k]
-		count := int(b.count)
-		if count == 1 {
-			idx := b.head
-			out_xs[k] = canonical_f64(src.xs[idx])
-			out_ys[k] = canonical_f64(src.ys[idx])
-			out_zs[k] = canonical_f64(src.zs[idx])
-			if has_int {
-				out_ints[k] = canonical_f32(src.intensities[idx])
-			}
-			continue
-		}
-		if count == 2 {
-			p0 := b.head
-			p1 := ws.next_pt[p0]
-			out_xs[k] = reduce_pair_coord(src.xs[p0], src.xs[p1])
-			out_ys[k] = reduce_pair_coord(src.ys[p0], src.ys[p1])
-			out_zs[k] = reduce_pair_coord(src.zs[p0], src.zs[p1])
-			if has_int {
-				out_ints[k] = reduce_pair_intensity(src.intensities[p0], src.intensities[p1])
-			}
-			continue
-		}
-		mut cur := b.head
-		mut filled := 0
-		for cur != voxel_list_end {
-			cell_pts[filled] = CellPoint{
-				x:         canonical_f64(src.xs[cur])
-				y:         canonical_f64(src.ys[cur])
-				z:         canonical_f64(src.zs[cur])
-				intensity: if has_int { canonical_f32(src.intensities[cur]) } else { f32(0.0) }
-			}
-			filled++
-			cur = ws.next_pt[cur]
-		}
-		sort_cell_points(mut cell_pts, count, has_int)
-		rx, ry, rz, ri := reduce_cell_centroid(cell_pts, count, has_int)
-		out_xs[k] = rx
-		out_ys[k] = ry
-		out_zs[k] = rz
-		if has_int {
-			out_ints[k] = ri
+	b := ws.voxels[k]
+	count := int(b.count)
+	if count == 1 {
+		return canonical_cloud_point(src, int(b.head))
+	}
+	if count == 2 {
+		p0 := cloud_point(src, int(b.head))
+		p1 := cloud_point(src, int(ws.next_pt[b.head]))
+		return CellPoint{
+			x:         reduce_pair_coord(p0.x, p1.x)
+			y:         reduce_pair_coord(p0.y, p1.y)
+			z:         reduce_pair_coord(p0.z, p1.z)
+			intensity: reduce_pair_intensity(p0.intensity, p1.intensity)
 		}
 	}
+	mut cur := b.head
+	mut filled := 0
+	for cur != voxel_list_end {
+		cell_pts[filled] = canonical_cloud_point(src, int(cur))
+		filled++
+		cur = ws.next_pt[cur]
+	}
+	sort_cell_points(mut cell_pts, count, has_int)
+	rx, ry, rz, ri := reduce_cell_centroid(cell_pts, count, has_int)
+	return CellPoint{
+		x:         rx
+		y:         ry
+		z:         rz
+		intensity: ri
+	}
+}
+
+fn emit_centroids(src &PointCloud, ws &VoxelWorkspace, mut cell_pts []CellPoint, mut out_xs []f64, mut out_ys []f64, mut out_zs []f64, mut out_ints []f32) {
+	for k := 0; k < ws.v_count; k++ {
+		center := voxel_centroid(src, ws, k, mut cell_pts)
+		out_xs[k] = center.x
+		out_ys[k] = center.y
+		out_zs[k] = center.z
+		if src.has_int {
+			out_ints[k] = center.intensity
+		}
+	}
+}
+
+fn write_cloud_centroids(src &PointCloud, mut dst PointCloud, mut ws VoxelWorkspace, mut cell_pts []CellPoint) {
+	aliased := src.xs.data == dst.xs.data
+	for k := 0; k < ws.v_count; k++ {
+		center := voxel_centroid(src, &ws, k, mut cell_pts)
+		// Voxel member sets are disjoint, so writing at the head cannot spoil
+		// an unread voxel even when the two clouds are the same.
+		destination := if aliased { int(ws.voxels[k].head) } else { k }
+		dst.write_cloud_point(destination, center)
+	}
+	if aliased {
+		// The membership lists are no longer needed. Reuse their storage to track
+		// each centroid's current slot while moving the outputs into canonical order.
+		for i := 0; i < ws.next_pt.len; i++ {
+			ws.next_pt[i] = voxel_list_end
+		}
+		for k := 0; k < ws.v_count; k++ {
+			ws.next_pt[ws.voxels[k].head] = u32(k)
+		}
+		for k := 0; k < ws.v_count; k++ {
+			head := int(ws.voxels[k].head)
+			if head != k {
+				center := cloud_point(&dst, head)
+				dst.write_cloud_point(head, cloud_point(&dst, k))
+				dst.write_cloud_point(k, center)
+				displaced := ws.next_pt[k]
+				if displaced != voxel_list_end {
+					ws.voxels[displaced].head = u32(head)
+				}
+				ws.next_pt[head] = displaced
+				ws.next_pt[k] = u32(k)
+			}
+		}
+	}
+	dst.trim_cloud_points(ws.v_count)
 }
 
 // voxel_downsample returns a new RAM-bounded PointCloud containing one centroid
@@ -1067,6 +1118,7 @@ pub fn voxel_downsample_into(src &PointCloud, mut dst PointCloud, cfg VoxelDowns
 		u64(0)
 	}
 	_ = voxel_checked_alloc_bytes(v_count, u64(sizeof(f64)))!
+	// Preserve the existing memory-budget acceptance boundary for callers.
 	tmp_bytes := voxel_checked_mul(u64(v_count), per_pt)!
 	live_ws := voxel_checked_add(ws.next_bytes, ws.voxels_bytes)!
 	pass2_total := voxel_checked_add(voxel_checked_add(live_ws, cell_bytes)!, tmp_bytes)!
@@ -1074,52 +1126,24 @@ pub fn voxel_downsample_into(src &PointCloud, mut dst PointCloud, cfg VoxelDowns
 
 	sort_voxels_in_place(mut ws.voxels, v_count)
 
-	mut cell_pts := []CellPoint{}
-	if ws.max_cell_count >= 3 {
-		cell_pts = []CellPoint{len: ws.max_cell_count, cap: ws.max_cell_count}
-		unsafe { cell_pts.flags.set(.noslices) }
-	}
-	defer {
-		unsafe { cell_pts.free() }
-	}
-
-	mut tmp_x := []f64{len: v_count, cap: v_count}
-	mut tmp_y := []f64{len: v_count, cap: v_count}
-	mut tmp_z := []f64{len: v_count, cap: v_count}
-	unsafe {
-		tmp_x.flags.set(.noslices)
-		tmp_y.flags.set(.noslices)
-		tmp_z.flags.set(.noslices)
-	}
-	mut tmp_int := []f32{}
-	if src.has_int {
-		tmp_int = []f32{len: v_count, cap: v_count}
-		unsafe { tmp_int.flags.set(.noslices) }
-	}
-	defer {
+	mut stack := [16]CellPoint{}
+	if ws.max_cell_count <= stack.len {
+		// Borrow stack storage without V's mutable fixed-array heap promotion.
+		mut cell_pts := []CellPoint{}
 		unsafe {
-			tmp_x.free()
-			tmp_y.free()
-			tmp_z.free()
-			tmp_int.free()
+			cell_pts.data = voidptr(stack)
+			cell_pts.len = ws.max_cell_count
+			cell_pts.cap = ws.max_cell_count
+			cell_pts.flags = .nofree | .nogrow
 		}
-	}
-
-	emit_centroids(src, &ws, mut cell_pts, mut tmp_x, mut tmp_y, mut tmp_z, mut tmp_int)
-
-	dst.xs.clear()
-	dst.ys.clear()
-	dst.zs.clear()
-	if dst.has_int {
-		dst.intensities.clear()
-	}
-	for i := 0; i < v_count; i++ {
-		dst.xs << tmp_x[i]
-		dst.ys << tmp_y[i]
-		dst.zs << tmp_z[i]
-		if dst.has_int {
-			dst.intensities << tmp_int[i]
+		write_cloud_centroids(src, mut dst, mut ws, mut cell_pts)
+	} else {
+		// vlint:allow(mem-into-direct-alloc): Canonical reduction must sort a whole voxel's points without mutating the source or overwriting unread aliased input.
+		mut cell_pts := []CellPoint{len: ws.max_cell_count}
+		defer {
+			unsafe { cell_pts.free() }
 		}
+		write_cloud_centroids(src, mut dst, mut ws, mut cell_pts)
 	}
 	dst.obs_at = src.obs_at
 	dst.qual_val = src.qual_val

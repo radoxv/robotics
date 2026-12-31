@@ -4,6 +4,7 @@ All notable changes to `radoxv/robotics` are documented in this file.
 
 ## [Unreleased]
 
+- Adopt vlint 0.5.4 and DRIFT 0.19.0, and write point-cloud transforms, voxel centroids, and replay indexes directly into caller storage.
 
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
