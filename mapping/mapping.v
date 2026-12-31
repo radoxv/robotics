@@ -665,54 +665,52 @@ pub fn (pc &PointCloud) transform_into(tr spatial.Transform, mut dst PointCloud)
 	if dst.cap() < n {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination point cloud capacity too small')
 	}
-	mut tmp_x := []f64{len: n, cap: n}
-	mut tmp_y := []f64{len: n, cap: n}
-	mut tmp_z := []f64{len: n, cap: n}
-	mut tmp_int := []f32{}
-	unsafe {
-		tmp_x.flags.set(.noslices)
-		tmp_y.flags.set(.noslices)
-		tmp_z.flags.set(.noslices)
-	}
-	if dst.has_int {
-		tmp_int = []f32{len: n, cap: n}
-		unsafe { tmp_int.flags.set(.noslices) }
-	}
-	defer {
-		unsafe {
-			tmp_x.free()
-			tmp_y.free()
-			tmp_z.free()
-			tmp_int.free()
-		}
+	// A transformed coordinate can overflow even when the input point is valid.
+	for i := 0; i < n; i++ {
+		pt := geometry.new_point3(pc.xs[i], pc.ys[i], pc.zs[i], pc.unit_val)!
+		_ = tr.apply_point(pt, pc.frame_val)!
 	}
 	for i := 0; i < n; i++ {
 		pt := geometry.new_point3(pc.xs[i], pc.ys[i], pc.zs[i], pc.unit_val)!
 		tpt := tr.apply_point(pt, pc.frame_val)!
-		tmp_x[i] = tpt.x()
-		tmp_y[i] = tpt.y()
-		tmp_z[i] = tpt.z()
-		if dst.has_int {
-			tmp_int[i] = if pc.has_int { pc.intensities[i] } else { f32(0.0) }
-		}
+		dst.write_cloud_point(i, CellPoint{
+			x:         tpt.x()
+			y:         tpt.y()
+			z:         tpt.z()
+			intensity: if dst.has_int && pc.has_int { pc.intensities[i] } else { f32(0.0) }
+		})
 	}
-	dst.xs.clear()
-	dst.ys.clear()
-	dst.zs.clear()
-	if dst.has_int {
-		dst.intensities.clear()
-	}
-	for i := 0; i < n; i++ {
-		dst.xs << tmp_x[i]
-		dst.ys << tmp_y[i]
-		dst.zs << tmp_z[i]
-		if dst.has_int {
-			dst.intensities << tmp_int[i]
-		}
-	}
+	dst.trim_cloud_points(n)
 	dst.obs_at = pc.obs_at
 	dst.qual_val = pc.qual_val
 	return n
+}
+
+fn (mut pc PointCloud) write_cloud_point(i int, pt CellPoint) {
+	if i < pc.xs.len {
+		pc.xs[i] = pt.x
+		pc.ys[i] = pt.y
+		pc.zs[i] = pt.z
+		if pc.has_int {
+			pc.intensities[i] = pt.intensity
+		}
+	} else {
+		pc.xs << pt.x
+		pc.ys << pt.y
+		pc.zs << pt.z
+		if pc.has_int {
+			pc.intensities << pt.intensity
+		}
+	}
+}
+
+fn (mut pc PointCloud) trim_cloud_points(n int) {
+	pc.xs.trim(n)
+	pc.ys.trim(n)
+	pc.zs.trim(n)
+	if pc.has_int {
+		pc.intensities.trim(n)
+	}
 }
 
 // destroy releases owned coordinate buffers idempotently under -gc none.

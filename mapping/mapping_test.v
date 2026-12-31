@@ -980,6 +980,21 @@ fn test_voxel_downsample_caps_ram_metadata_and_into_atomicity() ! {
 	assert math.abs(alias_pc.point_at(1)!.x() - 0.195) < 1e-12
 	assert math.abs(alias_pc.point_at(1)!.y() - 0.195) < 1e-12
 	assert math.abs(f64(alias_pc.intensity_at(1)!) - 20.5) < 1e-5
+
+	// Three occupied destination slots form a permutation cycle, not spare space.
+	alias_pc.trim_cloud_points(0)
+	alias_pc.push_point(1.0, 0.0, 0.0, 11.0)!
+	alias_pc.push_point(2.0, 0.0, 0.0, 12.0)!
+	alias_pc.push_point(0.0, 0.0, 0.0, 10.0)!
+	assert voxel_downsample_into(alias_pc, mut alias_pc, VoxelDownsampleConfig{
+		resolution:       1.0
+		max_voxels:       8
+		max_memory_bytes: alias_req
+	})! == 3
+	for i in 0 .. 3 {
+		assert alias_pc.point_at(i)!.x() == f64(i)
+		assert alias_pc.intensity_at(i)! == f32(10 + i)
+	}
 }
 
 fn voxel_reader_worker(src &PointCloud, expected_len int, expected_x0 f64, expected_i0 f32, cfg VoxelDownsampleConfig, iters int) {

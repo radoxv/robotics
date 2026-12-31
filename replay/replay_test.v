@@ -1631,11 +1631,27 @@ fn test_ad84_time_index_fail_closed_and_tamper() ! {
 		assert b == u8(0x7e)
 	}
 
-	mut wire := []u8{len: need, cap: need}
+	mut wire := []u8{len: need, cap: need, init: u8(0x7e)}
 	unsafe { wire.flags.set(.noslices) }
 	defer {
 		unsafe { wire.free() }
 	}
+	last := idx1.checkpoints.len - 1
+	valid_checkpoint := idx1.checkpoints[last]
+	idx1.checkpoints[last] = TimeIndexCheckpoint{
+		...valid_checkpoint
+		pos: -1
+	}
+	if _ := idx1.encode_into(mut wire) {
+		assert false, 'out-of-range final checkpoint must fail before the first write'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	for b in wire {
+		assert b == u8(0x7e)
+	}
+	idx1.checkpoints[last] = valid_checkpoint
 	written := idx1.encode_into(mut wire)!
 	assert written == need
 	r1.close()!
